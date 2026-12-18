@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Ruff
+.ruff_cache/
+
+# Ortam / gizli bilgiler
+.env
+.env.*
+!.env.example
+
+# Editör / işletim sistemi
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# AppImage test artıkları (testler /tmp/appimag-test altında koşar)
+*.AppImage
+*.appimage

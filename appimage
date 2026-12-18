@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# Her AppImage için firejail sarmalayıcısı üretir ve GNOME .desktop kısayollarını ona yönlendirir.
+# Kullanım: appimage [--no-net | --remove] [-h|--help]
+set -euo pipefail
+
+APPS_DIR="${APPS_DIR:-$HOME/Applications}"
+SANDBOX_ROOT="${SANDBOX_ROOT:-$HOME/.sandboxes}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+DESKTOP_DIR="${DESKTOP_DIR:-$HOME/.local/share/applications}"
+ICON_ROOT="${ICON_ROOT:-$HOME/.local/share/icons/hicolor}"
+CONFIG_DIR="${CONFIG_DIR:-$HOME/.config/appimage-sandbox}"
+NO_NET=0
+REMOVE=0
+
+usage() {
+    cat <<USAGE
+Kullanım: ${0##*/} [--no-net | --remove]
+
+  --no-net   Üretilen sarmalayıcılar varsayılan olarak ağ erişimini kapatır
+  --remove   Sarmalayıcıları siler, kısayolları doğrudan AppImage'e geri çevirir
+             (sandbox verisi ~/.sandboxes altında korunur)
+  -h, --help Bu yardımı gösterir
+
+Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
+Uygulama başına firejail ayarları: $CONFIG_DIR/<slug>.conf (appimage-gui ile düzenlenir)
+USAGE
+}
+
+case "${1:-}" in
+    "") ;;
+    --no-net) NO_NET=1 ;;
+    --remove) REMOVE=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "Bilinmeyen seçenek: $1" >&2; usage >&2; exit 2 ;;
+esac
+
+if [ "$REMOVE" -eq 0 ] && ! command -v firejail >/dev/null 2>&1; then
+    echo "firejail bulunamadı. Kurmak için: sudo apt install firejail" >&2
+    exit 1
+fi
+
+if [ ! -d "$APPS_DIR" ]; then
+    echo "Uygulama klasörü yok: $APPS_DIR" >&2
+    exit 1
+fi
+
+if [ "$REMOVE" -eq 0 ]; then
+    mkdir -p "$SANDBOX_ROOT" "$BIN_DIR" "$DESKTOP_DIR"
+fi
+
+slugify() {
+    local s="${1%.desktop}"
+    s="${s%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}"
+    printf '%s' "$s" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//'
+}
+
+# AppImage dosyalarının 8. baytında "AI" imzası bulunur (tip 1 ve tip 2).
+is_appimage_target() {
+    local magic
+    [ -f "$1" ] || return 1
+    magic="$(LC_ALL=C dd if="$1" bs=1 skip=8 count=2 2>/dev/null || true)"
+    [ "$magic" = "AI" ]
+}
+
+write_wrapper() {
+    local wrapper="$1" app="$2" sbox="$3" conf="$4" tmp
+    tmp="$(mktemp "$wrapper.XXXXXX")"
+    {
+        printf '#!/usr/bin/env bash\nset -euo pipefail\n\n'
+        printf 'TARGET_APP=%q\nSANDBOX_DIR=%q\nCONF=%q\nDEFAULT_NO_NET=%q\n\n' "$app" "$sbox" "$conf" "$NO_NET"
+        cat <<'BODY'
+# Ayarlar her başlatmada $CONF dosyasından okunur (satır: anahtar=değer).
+# Anahtarlar: net, sound, gpu, devices, caps_drop, seccomp (on|off); path=, ropath= (mutlak yol).
+net=on sound=on gpu=on devices=on caps_drop=off seccomp=off
+[ "$DEFAULT_NO_NET" -eq 1 ] && net=off
+rw_paths=() ro_paths=()
+
+if [ -r "$CONF" ]; then
+    while IFS='=' read -r key val || [ -n "$key" ]; do
+        case "$key" in
+            net | sound | gpu | devices | caps_drop | seccomp)
+                [ "$val" = on ] || [ "$val" = off ] && printf -v "$key" '%s' "$val"
+                ;;
+            path | ropath)
+                if [[ "$val" != /* || "$val" == *"/../"* || "$val" == */.. ]]; then
+                    echo "Geçersiz yol atlandı: $val" >&2
+                elif [ ! -e "$val" ]; then
+                    echo "Yol yok, atlandı: $val" >&2
+                elif [ "$val" = "$HOME" ]; then
+                    echo "Ev dizininin tamamı paylaşılamaz, atlandı: $val" >&2
+                elif [ "$key" = path ]; then
+                    rw_paths+=("$val")
+                else
+                    ro_paths+=("$val")
+                fi
+                ;;
+        esac
+    done <"$CONF"
+fi
+
+if [ "${1:-}" = "--no-net" ]; then
+    shift
+    net=off
+fi
+
+mkdir -p "$SANDBOX_DIR"
+
+FJ=(--appimage --noprofile --private-tmp)
+[ "$net" = off ] && FJ+=(--net=none)
+[ "$sound" = off ] && FJ+=(--nosound)
+[ "$gpu" = off ] && FJ+=(--no3d)
+[ "$devices" = off ] && FJ+=(--private-dev)
+[ "$caps_drop" = on ] && FJ+=(--caps.drop=all)
+[ "$seccomp" = on ] && FJ+=(--seccomp)
+
+# Ev dizini altındaki ek yollar --private ile birleşemez: bu durumda ev dizini
+# gerçek yollarıyla kalır (yalnızca izinli yollar görünür) ve HOME sandbox'a yönlenir.
+home_paths=()
+for p in "${rw_paths[@]}" "${ro_paths[@]}"; do
+    [[ "$p" == "$HOME"/* ]] && home_paths+=("$p")
+done
+
+if [ "${#home_paths[@]}" -gt 0 ]; then
+    FJ+=(--whitelist="$SANDBOX_DIR")
+    for p in "${home_paths[@]}"; do FJ+=(--whitelist="$p"); done
+    export HOME="$SANDBOX_DIR"
+else
+    FJ+=(--private="$SANDBOX_DIR")
+fi
+for p in "${ro_paths[@]}"; do FJ+=(--read-only="$p"); done
+
+exec firejail "${FJ[@]}" "$TARGET_APP" "$@"
+BODY
+    } >"$tmp"
+    chmod +x "$tmp"
+    mv -f "$tmp" "$wrapper"
+}
+
+# Bu script'in ürettiği sarmalayıcılar TARGET_APP= imzası taşır.
+is_own_wrapper() {
+    grep -q '^TARGET_APP=' "$1" 2>/dev/null
+}
+
+# Yalnızca bu script'in ürettiği sarmalayıcıyı siler (TARGET_APP= imzası aranır).
+remove_wrapper() {
+    local wrapper="$1"
+    [ -e "$wrapper" ] || return 0
+    if ! is_own_wrapper "$wrapper"; then
+        echo "Atlandı (bu scriptin ürettiği bir sarmalayıcı değil): $wrapper" >&2
+        return 1
+    fi
+    rm -f "$wrapper"
+    echo "Sarmalayıcı silindi: $wrapper"
+}
+
+# AppImage (tip 2) içindeki squashfs'ten ikonu ÇALIŞTIRMADAN çıkarır; başarılıysa
+# ikon adını (slug) yazdırır. unsquashfs/readelf yoksa ya da ikon bulunamazsa sessizce boş döner.
+extract_icon() {
+    local app="$1" slug="$2" shoff shentsize shnum offset tmp cand dest
+    command -v unsquashfs >/dev/null 2>&1 || return 0
+    command -v readelf >/dev/null 2>&1 || return 0
+
+    if [ -f "$ICON_ROOT/256x256/apps/$slug.png" ] || [ -f "$ICON_ROOT/scalable/apps/$slug.svg" ]; then
+        printf '%s' "$slug"
+        return 0
+    fi
+
+    shoff="$(readelf -h "$app" 2>/dev/null | awk '/Start of section headers/{print $5}')"
+    shentsize="$(readelf -h "$app" 2>/dev/null | awk '/Size of section headers/{print $5}')"
+    shnum="$(readelf -h "$app" 2>/dev/null | awk '/Number of section headers/{print $5}')"
+    [[ "$shoff$shentsize$shnum" =~ ^[0-9]+$ ]] || return 0
+    offset=$((shoff + shentsize * shnum))
+
+    tmp="$(mktemp -d)"
+    unsquashfs -o "$offset" -n -f -d "$tmp/sq" "$app" '.DirIcon' '*.png' '*.svg' \
+        'usr/share/icons/hicolor/*/apps/*' >/dev/null 2>&1 || true
+
+    # Öncelik: .DirIcon, kökteki görseller, sonra hicolor altındaki en büyük dosyalar.
+    local -a candidates=("$tmp/sq/.DirIcon" "$tmp"/sq/*.png "$tmp"/sq/*.svg)
+    while IFS= read -r cand; do
+        candidates+=("$cand")
+    done < <(ls -S "$tmp"/sq/usr/share/icons/hicolor/*/apps/* 2>/dev/null || true)
+
+    for cand in "${candidates[@]}"; do
+        cand="$(readlink -f "$cand" 2>/dev/null || true)"
+        # Sembolik bağ AppImage dışına kaçamaz; 5 MB üstü dosyalar alınmaz.
+        [[ "$cand" == "$tmp"/sq/* ]] && [ -f "$cand" ] || continue
+        [ "$(stat -c %s "$cand")" -le 5242880 ] || continue
+        if [ "$(head -c 4 "$cand" | od -An -tx1 | tr -d ' ')" = "89504e47" ]; then
+            dest="$ICON_ROOT/256x256/apps/$slug.png"
+        elif head -c 512 "$cand" | grep -q '<svg\|<?xml'; then
+            dest="$ICON_ROOT/scalable/apps/$slug.svg"
+        else
+            continue
+        fi
+        if mkdir -p "$(dirname "$dest")" && cp -f "$cand" "$dest"; then
+            printf '%s' "$slug"
+        else
+            echo "İkon kopyalanamadı: $dest" >&2
+        fi
+        break
+    done
+    rm -rf "$tmp"
+}
+
+create_desktop_entry() {
+    local slug="$1" wrapper="$2" app_name="$3" app="$4" df icon icon_line=""
+    df="$DESKTOP_DIR/$slug.desktop"
+    [ -e "$df" ] && return 0
+    icon="$(extract_icon "$app" "$slug")"
+    [ -z "$icon" ] || icon_line="Icon=$icon"
+    cat >"$df" <<ENTRY
+[Desktop Entry]
+Type=Application
+Name=$app_name
+Exec="$wrapper" %U
+Terminal=false
+Categories=Utility;
+${icon_line}
+ENTRY
+    echo "GNOME kısayolu oluşturuldu: $df"
+}
+
+# Exec satırında slug tam bir yol bileşeni olarak geçiyor mu?
+# (…/slug, …/slug" ya da …/slug argümanla; /apps gibi önekler eşleşmez)
+exec_targets_slug() {
+    local line="$1" slug="$2"
+    [[ "$line" == *"/$slug" || "$line" == *"/$slug " || "$line" == *"/$slug\""* ]]
+}
+
+# Eşleşen TÜM .desktop dosyalarını günceller (örn. ana + -handler kayıtları).
+# Hiç eşleşme yoksa yeni bir kısayol oluşturur.
+# exec_cmd: Exec satırına yazılacak komut (sarmalayıcı ya da kaldırmada AppImage yolu).
+sync_gnome_desktop() {
+    local slug="$1" wrapper="$2" target_base="$3" app_name="$4" exec_cmd="$5" app="$6"
+    local df exec_line name_val field_codes new_exec tmp matched=0
+
+    for df in "$DESKTOP_DIR"/*.desktop; do
+        [ -f "$df" ] || continue
+        exec_line="$(grep -m1 '^Exec=' "$df" 2>/dev/null || true)"
+        name_val="$(grep -m1 '^Name=' "$df" 2>/dev/null | sed 's/^Name=//' || true)"
+
+        if [ "$(basename "$df" .desktop)" = "$slug" ] ||
+            [ "$(slugify "$name_val")" = "$slug" ] ||
+            [[ "$exec_line" == *"$target_base"* ]] ||
+            exec_targets_slug "$exec_line" "$slug"; then
+            matched=1
+
+            field_codes="$(printf '%s\n' "$exec_line" | grep -oE '%[fFuUdDnNickvm]' | tr '\n' ' ' | sed 's/ *$//' || true)"
+            new_exec="Exec=$exec_cmd${field_codes:+ $field_codes}"
+
+            if [ "$exec_line" != "$new_exec" ]; then
+                tmp="$(mktemp "$df.XXXXXX")"
+                awk -v r="$new_exec" 'BEGIN{d=0} /^Exec=/ && !d{print r; d=1; next} {print} END{if(!d) print r}' "$df" >"$tmp"
+                chmod --reference="$df" "$tmp"
+                mv -f "$tmp" "$df"
+                echo "GNOME kısayolu güncellendi: $df"
+            fi
+        fi
+    done
+
+    [ "$matched" -eq 1 ] || [ "$REMOVE" -eq 1 ] || create_desktop_entry "$slug" "$wrapper" "$app_name" "$app"
+}
+
+found=0
+skipped=0
+declare -A seen=()
+
+while IFS= read -r -d '' app; do
+    is_appimage_target "$app" || continue
+
+    base="$(basename "$app")"
+    slug="$(slugify "$base")"
+    [ -n "$slug" ] || continue
+    case "$slug" in
+        . | ..)
+            echo "Atlandı (geçersiz ad: $slug): $app" >&2
+            skipped=$((skipped + 1))
+            continue
+            ;;
+    esac
+
+    if [ -n "${seen[$slug]:-}" ]; then
+        echo "Atlandı (aynı ad: $slug): $app" >&2
+        skipped=$((skipped + 1))
+        continue
+    fi
+    seen[$slug]="$app"
+
+    wrapper="$BIN_DIR/$slug"
+    sbox="$SANDBOX_ROOT/$slug"
+
+    if [ "$REMOVE" -eq 1 ]; then
+        # Sarmalayıcı silinemediyse (yabancı dosya) kısayola dokunma.
+        if remove_wrapper "$wrapper"; then
+            sync_gnome_desktop "$slug" "$wrapper" "$base" "" "\"$app\"" "$app"
+            found=$((found + 1))
+        fi
+        continue
+    fi
+
+    chmod +x "$app" 2>/dev/null || true
+    if [ -e "$wrapper" ] && ! is_own_wrapper "$wrapper"; then
+        echo "Atlandı (mevcut dosya bu scriptin sarmalayıcısı değil): $wrapper" >&2
+        skipped=$((skipped + 1))
+        continue
+    fi
+    mkdir -p "$sbox"
+    write_wrapper "$wrapper" "$app" "$sbox" "$CONFIG_DIR/$slug.conf"
+
+    echo "Sarmalayıcı hazır: $wrapper -> $app"
+    found=$((found + 1))
+    sync_gnome_desktop "$slug" "$wrapper" "$base" "${base%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}" "\"$wrapper\"" "$app"
+done < <(find -L "$APPS_DIR" -maxdepth 2 -type f -print0 | sort -z)
+
+update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+if [ "$REMOVE" -eq 1 ]; then
+    echo "Kaldırılan uygulama: $found (atlanan: $skipped). Sandbox verisi korundu: $SANDBOX_ROOT"
+else
+    echo "Toplam işlenen uygulama: $found (atlanan: $skipped)"
+fi

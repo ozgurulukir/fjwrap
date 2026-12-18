@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""AppImage sarmalayıcı yöneticisi: ./appimage scriptini çalıştıran basit GTK4 arayüzü."""
+
+import subprocess
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+from sandbox_config import list_apps  # noqa: E402
+from settings_dialog import SettingsDialog  # noqa: E402
+
+SCRIPT = Path(__file__).resolve().parent / "appimage"
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="AppImage Yöneticisi")
+        self.set_default_size(640, 520)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(12)
+        self.set_child(box)
+
+        self.apps_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        apps_scroll = Gtk.ScrolledWindow(child=self.apps_list, vexpand=True)
+        apps_scroll.set_min_content_height(180)
+        box.append(apps_scroll)
+
+        self.no_net = Gtk.CheckButton(label="Ağ erişimini kapat (--no-net)")
+        box.append(self.no_net)
+
+        buttons = Gtk.Box(spacing=8)
+        self.install_btn = Gtk.Button(label="Kur / Güncelle")
+        self.install_btn.connect("clicked", self.on_install)
+        self.remove_btn = Gtk.Button(label="Sarmalayıcıları Kaldır")
+        self.remove_btn.add_css_class("destructive-action")
+        self.remove_btn.connect("clicked", self.on_remove)
+        refresh_btn = Gtk.Button(label="Yenile")
+        refresh_btn.connect("clicked", lambda _b: self.refresh())
+        for b in (self.install_btn, self.remove_btn, refresh_btn):
+            buttons.append(b)
+        box.append(buttons)
+
+        self.log = Gtk.TextView(editable=False, monospace=True, cursor_visible=False)
+        box.append(Gtk.ScrolledWindow(child=self.log, vexpand=True))
+        self.refresh()
+
+    def refresh(self):
+        while (row := self.apps_list.get_first_child()) is not None:
+            self.apps_list.remove(row)
+        apps = list_apps()
+        for name, slug, wrapped in apps:
+            row = Gtk.Box(spacing=8)
+            row.append(
+                Gtk.Label(
+                    label=f"{'✔' if wrapped else '✘'}  {name}", xalign=0, hexpand=True
+                )
+            )
+            settings = Gtk.Button(label="Ayarlar…")
+            settings.connect("clicked", self.on_settings, name, slug)
+            row.append(settings)
+            self.apps_list.append(row)
+        done = sum(1 for _n, _s, w in apps if w)
+        self.set_title(f"AppImage Yöneticisi — {done}/{len(apps)} sarmalanmış")
+
+    def on_settings(self, _button, name: str, slug: str):
+        def saved(_slug):
+            self.append_log(
+                f"{name}: ayarlar kaydedildi (sonraki başlatmada geçerli)\n"
+            )
+
+        SettingsDialog(self, name, slug, saved).present()
+
+    def append_log(self, text: str):
+        buf = self.log.get_buffer()
+        buf.insert(buf.get_end_iter(), text)
+        mark = buf.create_mark(None, buf.get_end_iter(), False)
+        self.log.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+
+    def set_busy(self, busy: bool):
+        for b in (self.install_btn, self.remove_btn):
+            b.set_sensitive(not busy)
+
+    def run_script(self, args: list[str]):
+        self.set_busy(True)
+        self.append_log(f"$ appimage {' '.join(args)}\n")
+
+        def worker():
+            try:
+                proc = subprocess.Popen(
+                    ["bash", str(SCRIPT), *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                for line in proc.stdout or ():
+                    GLib.idle_add(self.append_log, line)
+                code = proc.wait()
+                GLib.idle_add(self.append_log, f"Bitti (çıkış kodu {code})\n\n")
+            except OSError as err:
+                GLib.idle_add(self.append_log, f"Hata: {err}\n\n")
+            finally:
+                GLib.idle_add(self.refresh)
+                GLib.idle_add(self.set_busy, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_install(self, _button):
+        self.run_script(["--no-net"] if self.no_net.get_active() else [])
+
+    def on_remove(self, _button):
+        dialog = Gtk.AlertDialog(
+            message="Tüm sarmalayıcılar kaldırılsın mı?",
+            detail="Kısayollar doğrudan AppImage'e döner. Sandbox verisi korunur.",
+            buttons=["İptal", "Kaldır"],
+            cancel_button=0,
+            default_button=0,
+        )
+
+        def on_done(dlg, result):
+            try:
+                choice = dlg.choose_finish(result)
+            except GLib.Error:
+                return
+            if choice == 1:
+                self.run_script(["--remove"])
+
+        dialog.choose(self, None, on_done)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="local.aristo.appimage-gui")
+
+    def do_activate(self):
+        # Aynı pencereyi yeniden kullan; kapanmış pencereler listeden düşer.
+        windows = self.get_windows()
+        window = windows[0] if windows else Window(self)
+        window.present()
+
+
+if __name__ == "__main__":
+    App().run()
