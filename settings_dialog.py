@@ -1,11 +1,37 @@
 """Uygulama başına firejail ayarları penceresi (GTK4)."""
 
+from pathlib import Path
+
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from sandbox_config import FLAGS, AppConfig, is_valid_path, load_config, save_config  # noqa: E402
+
+
+def _make_paths_placeholder() -> Gtk.Widget:
+    box = Gtk.Box(
+        orientation=Gtk.Orientation.VERTICAL,
+        spacing=4,
+        halign=Gtk.Align.CENTER,
+        valign=Gtk.Align.CENTER,
+    )
+    box.add_css_class("empty-state")
+    icon = Gtk.Image.new_from_icon_name("folder-open-symbolic")
+    icon.set_pixel_size(28)
+    box.append(icon)
+    title = Gtk.Label(label="Ek yol eklenmedi")
+    title.add_css_class("section-title")
+    box.append(title)
+    detail = Gtk.Label(
+        label="Klasör veya dosya ekleyerek sandbox dışından erişim açabilirsiniz.",
+        wrap=True,
+        justify=Gtk.Justification.CENTER,
+    )
+    detail.add_css_class("subtitle")
+    box.append(detail)
+    return box
 
 
 class SettingsDialog(Gtk.Window):
@@ -13,49 +39,119 @@ class SettingsDialog(Gtk.Window):
         super().__init__(
             title=f"Ayarlar — {app_name}", transient_for=parent, modal=True
         )
-        self.set_default_size(520, 560)
+        self.set_default_size(560, 600)
+        self.set_size_request(440, 460)
         self.slug = slug
         self.on_saved = on_saved
         cfg = load_config(slug)
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(box, f"set_margin_{side}")(12)
-        self.set_child(box)
+        self._build_headerbar(app_name)
+        self._install_escape_shortcut()
 
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+        self.set_child(root)
+
+        self._build_flags_section(root, cfg)
+        self._build_paths_section(root, cfg)
+        self._build_footer(root)
+
+    def _build_headerbar(self, app_name: str) -> None:
+        header = Gtk.HeaderBar()
+        title_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            valign=Gtk.Align.CENTER,
+            spacing=0,
+        )
+        title_lbl = Gtk.Label(label="Ayarlar")
+        title_lbl.add_css_class("title")
+        sub_lbl = Gtk.Label(label=app_name, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        sub_lbl.add_css_class("subtitle")
+        title_box.append(title_lbl)
+        title_box.append(sub_lbl)
+        header.set_title_widget(title_box)
+        self.set_titlebar(header)
+
+    def _install_escape_shortcut(self) -> None:
+        key_ctrl = Gtk.EventControllerKey()
+
+        def on_key_pressed(_ctrl, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                self.close()
+                return True
+            return False
+
+        key_ctrl.connect("key-pressed", on_key_pressed)
+        self.add_controller(key_ctrl)
+
+    def _build_flags_section(self, root: Gtk.Box, cfg: AppConfig) -> None:
+        heading = Gtk.Label(label="İzinler ve Güvenlik", xalign=0)
+        heading.add_css_class("section-title")
+        root.append(heading)
+
+        flags_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        flags_list.add_css_class("list-card")
         self.switches: dict[str, Gtk.Switch] = {}
         for key, (label, _default) in FLAGS.items():
-            row = Gtk.Box(spacing=8)
-            row.append(Gtk.Label(label=label, xalign=0, hexpand=True))
+            row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+            lbl = Gtk.Label(label=label, xalign=0, hexpand=True, wrap=True)
             switch = Gtk.Switch(active=cfg.flags[key], valign=Gtk.Align.CENTER)
+            switch.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.switches[key] = switch
+            row.append(lbl)
             row.append(switch)
-            box.append(row)
+            flags_list.append(row)
+        root.append(flags_list)
 
-        box.append(Gtk.Separator())
-        box.append(
-            Gtk.Label(
-                label="Ek yollar (sandbox klasörüne ilaveten erişime açılır)",
-                xalign=0,
-                use_markup=False,
-            )
+    def _build_paths_section(self, root: Gtk.Box, cfg: AppConfig) -> None:
+        header = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        title_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True
         )
+        heading = Gtk.Label(label="Ek Yollar", xalign=0)
+        heading.add_css_class("section-title")
+        hint = Gtk.Label(
+            label="Sandbox klasörüne ilaveten erişime açılır",
+            xalign=0,
+            use_markup=False,
+        )
+        hint.add_css_class("subtitle")
+        title_box.append(heading)
+        title_box.append(hint)
+        header.append(title_box)
+
+        for label, pick_folder, tooltip in (
+            ("Klasör ekle…", True, "Erişime açılacak klasör seç"),
+            ("Dosya ekle…", False, "Erişime açılacak dosya seç"),
+        ):
+            btn = Gtk.Button(label=label, tooltip_text=tooltip, valign=Gtk.Align.CENTER)
+            btn.connect("clicked", self.on_add, pick_folder)
+            header.append(btn)
+        root.append(header)
+
         self.paths = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        box.append(Gtk.ScrolledWindow(child=self.paths, vexpand=True))
+        self.paths.add_css_class("list-card")
+        self.paths.set_placeholder(_make_paths_placeholder())
+        paths_scroll = Gtk.ScrolledWindow(
+            child=self.paths,
+            vexpand=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        paths_scroll.set_min_content_height(130)
+        root.append(paths_scroll)
+
         for path in cfg.rw_paths:
             self.add_path_row(path, read_only=False)
         for path in cfg.ro_paths:
             self.add_path_row(path, read_only=True)
 
-        add_row = Gtk.Box(spacing=8)
-        for label, pick_folder in (("Klasör ekle…", True), ("Dosya ekle…", False)):
-            btn = Gtk.Button(label=label)
-            btn.connect("clicked", self.on_add, pick_folder)
-            add_row.append(btn)
-        box.append(add_row)
-
-        self.status = Gtk.Label(xalign=0, wrap=True)
-        box.append(self.status)
+    def _build_footer(self, root: Gtk.Box) -> None:
+        self.status = Gtk.Label(xalign=0, wrap=True, visible=False)
+        self.status.add_css_class("error-banner")
+        root.append(self.status)
 
         actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         cancel = Gtk.Button(label="İptal")
@@ -65,15 +161,49 @@ class SettingsDialog(Gtk.Window):
         save.connect("clicked", self.on_save)
         actions.append(cancel)
         actions.append(save)
-        box.append(actions)
+        root.append(actions)
+        self.set_default_widget(save)
+
+    def _show_error(self, message: str) -> None:
+        self.status.set_text(message)
+        self.status.set_visible(bool(message))
 
     def add_path_row(self, path: str, read_only: bool):
-        row = Gtk.Box(spacing=8)
+        row = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
         row.path = path
-        row.append(Gtk.Label(label=path, xalign=0, hexpand=True, ellipsize=3))
-        row.ro_check = Gtk.CheckButton(label="salt okunur", active=read_only)
+        try:
+            is_dir = Path(path).is_dir()
+        except OSError:
+            is_dir = False
+        icon_name = "folder-symbolic" if is_dir else "text-x-generic-symbolic"
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(16)
+        icon.add_css_class("status-off")
+        row.append(icon)
+
+        path_lbl = Gtk.Label(
+            label=path,
+            xalign=0,
+            hexpand=True,
+            ellipsize=Pango.EllipsizeMode.MIDDLE,
+            tooltip_text=path,
+        )
+        row.append(path_lbl)
+        row.ro_check = Gtk.CheckButton(
+            label="salt okunur",
+            active=read_only,
+            tooltip_text="Yolu salt okunur olarak bağla",
+        )
         row.append(row.ro_check)
-        remove = Gtk.Button(icon_name="user-trash-symbolic")
+        remove = Gtk.Button(
+            icon_name="user-trash-symbolic",
+            tooltip_text="Yolu kaldır",
+            valign=Gtk.Align.CENTER,
+        )
+        remove.add_css_class("flat")
+        remove.update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"{path} yolunu kaldır"]
+        )
         remove.connect("clicked", lambda _b: self.paths.remove(row.get_parent()))
         row.append(remove)
         self.paths.append(row)
@@ -81,7 +211,8 @@ class SettingsDialog(Gtk.Window):
     def existing_paths(self) -> list[Gtk.Box]:
         rows, child = [], self.paths.get_first_child()
         while child:
-            rows.append(child.get_child())
+            if isinstance(child, Gtk.ListBoxRow):
+                rows.append(child.get_child())
             child = child.get_next_sibling()
         return rows
 
@@ -100,6 +231,7 @@ class SettingsDialog(Gtk.Window):
             path = gfile.get_path()
             if path and path not in {r.path for r in self.existing_paths()}:
                 self.add_path_row(path, read_only=False)
+                self._show_error("")
 
         (dialog.select_folder if pick_folder else dialog.open)(self, None, done)
 
@@ -108,7 +240,7 @@ class SettingsDialog(Gtk.Window):
         cfg.flags = {key: sw.get_active() for key, sw in self.switches.items()}
         for row in self.existing_paths():
             if not is_valid_path(row.path):
-                self.status.set_text(
+                self._show_error(
                     f"Geçersiz yol: {row.path}. Mutlak ve '..' içermeyen bir yol seçin."
                 )
                 return
@@ -118,7 +250,7 @@ class SettingsDialog(Gtk.Window):
         try:
             save_config(self.slug, cfg)
         except (OSError, ValueError) as err:
-            self.status.set_text(f"Kaydedilemedi: {err}")
+            self._show_error(f"Kaydedilemedi: {err}")
             return
         self.on_saved(self.slug)
         self.close()

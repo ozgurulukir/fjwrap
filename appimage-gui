@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AppImage sarmalayıcı yöneticisi: ./appimage scriptini çalıştıran basit GTK4 arayüzü."""
+"""AppImage sarmalayıcı yöneticisi: ./appimage scriptini çalıştıran GTK4 arayüzü."""
 
 import subprocess
 import threading
@@ -8,65 +8,279 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from sandbox_config import list_apps  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent / "appimage"
 
+APP_CSS = """
+.section-title {
+    font-weight: 700;
+    font-size: 0.95em;
+}
+.subtitle {
+    font-size: 0.85em;
+    opacity: 0.72;
+}
+.status-ok {
+    color: @success_color;
+}
+.status-off {
+    opacity: 0.6;
+}
+.list-card {
+    border-radius: 10px;
+    background-color: @theme_base_color;
+    border: 1px solid alpha(@borders, 0.85);
+}
+.list-card row {
+    padding: 8px 12px;
+}
+.list-card row:not(:last-child) {
+    border-bottom: 1px solid alpha(@borders, 0.45);
+}
+.log-view {
+    font-size: 0.88em;
+    background-color: @theme_base_color;
+}
+.empty-state {
+    padding: 28px 20px;
+    opacity: 0.75;
+}
+.error-banner {
+    color: @error_color;
+    font-weight: 600;
+}
+.pill-badge {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 0.8em;
+    font-weight: 600;
+}
+.pill-ok {
+    background-color: alpha(@success_color, 0.14);
+    color: @success_color;
+}
+.pill-off {
+    background-color: alpha(@theme_fg_color, 0.08);
+    color: alpha(@theme_fg_color, 0.72);
+}
+"""
+
+
+def _install_css() -> None:
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_string(APP_CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+
+def _make_empty_placeholder(icon_name: str, title: str, detail: str) -> Gtk.Widget:
+    box = Gtk.Box(
+        orientation=Gtk.Orientation.VERTICAL,
+        spacing=6,
+        halign=Gtk.Align.CENTER,
+        valign=Gtk.Align.CENTER,
+    )
+    box.add_css_class("empty-state")
+    icon = Gtk.Image.new_from_icon_name(icon_name)
+    icon.set_pixel_size(32)
+    box.append(icon)
+    heading = Gtk.Label(label=title)
+    heading.add_css_class("section-title")
+    box.append(heading)
+    sub = Gtk.Label(label=detail, wrap=True, justify=Gtk.Justification.CENTER)
+    sub.add_css_class("subtitle")
+    box.append(sub)
+    return box
+
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="AppImage Yöneticisi")
-        self.set_default_size(640, 520)
+        self.set_default_size(680, 560)
+        self.set_size_request(520, 420)
+        self._build_headerbar()
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(box, f"set_margin_{side}")(12)
-        self.set_child(box)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+        self.set_child(root)
+
+        self._build_apps_section(root)
+        self._build_actions_bar(root)
+        self._build_log_section(root)
+        self.refresh()
+
+    def _build_headerbar(self) -> None:
+        header = Gtk.HeaderBar()
+        title_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            valign=Gtk.Align.CENTER,
+            spacing=0,
+        )
+        title_lbl = Gtk.Label(label="AppImage Yöneticisi")
+        title_lbl.add_css_class("title")
+        self.subtitle_lbl = Gtk.Label(label="")
+        self.subtitle_lbl.add_css_class("subtitle")
+        title_box.append(title_lbl)
+        title_box.append(self.subtitle_lbl)
+        header.set_title_widget(title_box)
+
+        self.spinner = Gtk.Spinner(visible=False, valign=Gtk.Align.CENTER)
+        header.pack_start(self.spinner)
+
+        self.refresh_btn = Gtk.Button(
+            icon_name="view-refresh-symbolic", tooltip_text="Listeyi yenile"
+        )
+        self.refresh_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["Listeyi yenile"]
+        )
+        self.refresh_btn.connect("clicked", lambda _b: self.refresh())
+        header.pack_end(self.refresh_btn)
+
+        self.set_titlebar(header)
+
+    def _build_apps_section(self, root: Gtk.Box) -> None:
+        header = Gtk.Box(spacing=8)
+        heading = Gtk.Label(label="Uygulamalar", xalign=0, hexpand=True)
+        heading.add_css_class("section-title")
+        header.append(heading)
+        hint = Gtk.Label(label="~/Applications")
+        hint.add_css_class("subtitle")
+        header.append(hint)
+        root.append(header)
 
         self.apps_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        apps_scroll = Gtk.ScrolledWindow(child=self.apps_list, vexpand=True)
-        apps_scroll.set_min_content_height(180)
-        box.append(apps_scroll)
+        self.apps_list.add_css_class("list-card")
+        self.apps_list.set_placeholder(
+            _make_empty_placeholder(
+                "folder-symbolic",
+                "AppImage bulunamadı",
+                "Uygulamalarınızı ~/Applications klasörüne ekleyip yenileyin.",
+            )
+        )
+        apps_scroll = Gtk.ScrolledWindow(
+            child=self.apps_list,
+            vexpand=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        apps_scroll.set_min_content_height(190)
+        root.append(apps_scroll)
 
-        self.no_net = Gtk.CheckButton(label="Ağ erişimini kapat (--no-net)")
-        box.append(self.no_net)
+    def _build_actions_bar(self, root: Gtk.Box) -> None:
+        self.no_net = Gtk.CheckButton(
+            label="Ağ erişimini kapat (--no-net)",
+            tooltip_text="Kurulum sırasında varsayılan ağ erişimini kapatır",
+        )
+        root.append(self.no_net)
 
         buttons = Gtk.Box(spacing=8)
         self.install_btn = Gtk.Button(label="Kur / Güncelle")
+        self.install_btn.add_css_class("suggested-action")
         self.install_btn.connect("clicked", self.on_install)
+        buttons.append(self.install_btn)
+
+        spacer = Gtk.Box(hexpand=True)
+        buttons.append(spacer)
+
         self.remove_btn = Gtk.Button(label="Sarmalayıcıları Kaldır")
         self.remove_btn.add_css_class("destructive-action")
         self.remove_btn.connect("clicked", self.on_remove)
-        refresh_btn = Gtk.Button(label="Yenile")
-        refresh_btn.connect("clicked", lambda _b: self.refresh())
-        for b in (self.install_btn, self.remove_btn, refresh_btn):
-            buttons.append(b)
-        box.append(buttons)
+        buttons.append(self.remove_btn)
+        root.append(buttons)
 
-        self.log = Gtk.TextView(editable=False, monospace=True, cursor_visible=False)
-        box.append(Gtk.ScrolledWindow(child=self.log, vexpand=True))
-        self.refresh()
+    def _build_log_section(self, root: Gtk.Box) -> None:
+        header = Gtk.Box(spacing=8)
+        log_lbl = Gtk.Label(label="İşlem Günlüğü", xalign=0, hexpand=True)
+        log_lbl.add_css_class("section-title")
+        header.append(log_lbl)
+        clear_btn = Gtk.Button(
+            icon_name="edit-clear-symbolic",
+            tooltip_text="Günlüğü temizle",
+        )
+        clear_btn.add_css_class("flat")
+        clear_btn.update_property([Gtk.AccessibleProperty.LABEL], ["Günlüğü temizle"])
+        clear_btn.connect("clicked", lambda _b: self.log.get_buffer().set_text(""))
+        header.append(clear_btn)
+        root.append(header)
+
+        self.log = Gtk.TextView(
+            editable=False,
+            monospace=True,
+            cursor_visible=False,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            left_margin=10,
+            right_margin=10,
+            top_margin=8,
+            bottom_margin=8,
+        )
+        self.log.add_css_class("log-view")
+        self._log_end_mark = self.log.get_buffer().create_mark(
+            "end", self.log.get_buffer().get_end_iter(), False
+        )
+        log_scroll = Gtk.ScrolledWindow(child=self.log)
+        log_scroll.set_min_content_height(130)
+        log_frame = Gtk.Frame(child=log_scroll)
+        root.append(log_frame)
+
+    def _build_app_row(self, name: str, slug: str, wrapped: bool) -> Gtk.Box:
+        row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+
+        icon_name = "emblem-ok-symbolic" if wrapped else "dialog-warning-symbolic"
+        status_icon = Gtk.Image.new_from_icon_name(icon_name)
+        status_icon.set_pixel_size(16)
+        status_icon.add_css_class("status-ok" if wrapped else "status-off")
+        status_icon.set_tooltip_text(
+            "Sarmalayıcı kurulu" if wrapped else "Sarmalayıcı kurulu değil"
+        )
+        row.append(status_icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        name_lbl = Gtk.Label(
+            label=name,
+            xalign=0,
+            ellipsize=Pango.EllipsizeMode.MIDDLE,
+            tooltip_text=name,
+        )
+        slug_lbl = Gtk.Label(label=slug, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        slug_lbl.add_css_class("subtitle")
+        text_box.append(name_lbl)
+        text_box.append(slug_lbl)
+        row.append(text_box)
+
+        badge = Gtk.Label(label="Sarmalanmış" if wrapped else "Kurulu değil")
+        badge.add_css_class("pill-badge")
+        badge.add_css_class("pill-ok" if wrapped else "pill-off")
+        badge.set_valign(Gtk.Align.CENTER)
+        row.append(badge)
+
+        settings = Gtk.Button(label="Ayarlar…", valign=Gtk.Align.CENTER)
+        settings.set_tooltip_text(f"{name} için sandbox ayarları")
+        settings.update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"{name} ayarları"]
+        )
+        settings.connect("clicked", self.on_settings, name, slug)
+        row.append(settings)
+        return row
 
     def refresh(self):
-        while (row := self.apps_list.get_first_child()) is not None:
-            self.apps_list.remove(row)
+        self.apps_list.remove_all()
         apps = list_apps()
         for name, slug, wrapped in apps:
-            row = Gtk.Box(spacing=8)
-            row.append(
-                Gtk.Label(
-                    label=f"{'✔' if wrapped else '✘'}  {name}", xalign=0, hexpand=True
-                )
-            )
-            settings = Gtk.Button(label="Ayarlar…")
-            settings.connect("clicked", self.on_settings, name, slug)
-            row.append(settings)
-            self.apps_list.append(row)
+            self.apps_list.append(self._build_app_row(name, slug, wrapped))
         done = sum(1 for _n, _s, w in apps if w)
-        self.set_title(f"AppImage Yöneticisi — {done}/{len(apps)} sarmalanmış")
+        summary = f"{done}/{len(apps)} sarmalanmış"
+        self.subtitle_lbl.set_text(summary)
+        self.set_title(f"AppImage Yöneticisi — {summary}")
 
     def on_settings(self, _button, name: str, slug: str):
         def saved(_slug):
@@ -78,13 +292,24 @@ class Window(Gtk.ApplicationWindow):
 
     def append_log(self, text: str):
         buf = self.log.get_buffer()
-        buf.insert(buf.get_end_iter(), text)
-        mark = buf.create_mark(None, buf.get_end_iter(), False)
-        self.log.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+        end_iter = buf.get_end_iter()
+        buf.insert(end_iter, text)
+        buf.move_mark(self._log_end_mark, buf.get_end_iter())
+        self.log.scroll_to_mark(self._log_end_mark, 0.0, False, 0.0, 0.0)
 
     def set_busy(self, busy: bool):
-        for b in (self.install_btn, self.remove_btn):
-            b.set_sensitive(not busy)
+        for widget in (
+            self.install_btn,
+            self.remove_btn,
+            self.refresh_btn,
+            self.no_net,
+        ):
+            widget.set_sensitive(not busy)
+        self.spinner.set_visible(busy)
+        if busy:
+            self.spinner.start()
+        else:
+            self.spinner.stop()
 
     def run_script(self, args: list[str]):
         self.set_busy(True)
@@ -136,6 +361,10 @@ class Window(Gtk.ApplicationWindow):
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="local.aristo.appimage-gui")
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        _install_css()
 
     def do_activate(self):
         # Aynı pencereyi yeniden kullan; kapanmış pencereler listeden düşer.
