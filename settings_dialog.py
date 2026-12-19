@@ -9,6 +9,15 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from sandbox_config import FLAGS, AppConfig, is_valid_path, load_config, save_config  # noqa: E402
 
+FLAG_DESCRIPTIONS: dict[str, str] = {
+    "net": "Uygulamanın internete ve yerel ağa erişmesine izin verir.",
+    "sound": "Ses aygıtlarına erişmesine izin verir.",
+    "gpu": "3B / GPU hızlandırmasını kullanmasına izin verir.",
+    "devices": "Aygıt dosyalarına (/dev) erişmesine izin verir.",
+    "caps_drop": "Linux yeteneklerini (capabilities) kaldırarak izinleri daraltır.",
+    "seccomp": "Sistem çağrılarını süzerek saldırı yüzeyini daraltır.",
+}
+
 
 def _make_paths_placeholder() -> Gtk.Widget:
     box = Gtk.Box(
@@ -39,7 +48,7 @@ class SettingsDialog(Gtk.Window):
         super().__init__(
             title=f"Ayarlar — {app_name}", transient_for=parent, modal=True
         )
-        self.set_default_size(560, 600)
+        self.set_default_size(580, 680)
         self.set_size_request(440, 460)
         self.slug = slug
         self.on_saved = on_saved
@@ -97,11 +106,20 @@ class SettingsDialog(Gtk.Window):
         self.switches: dict[str, Gtk.Switch] = {}
         for key, (label, _default) in FLAGS.items():
             row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
-            lbl = Gtk.Label(label=label, xalign=0, hexpand=True, wrap=True)
+            text_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True
+            )
+            lbl = Gtk.Label(label=label, xalign=0, wrap=True)
+            text_box.append(lbl)
+            description = FLAG_DESCRIPTIONS.get(key)
+            if description:
+                detail = Gtk.Label(label=description, xalign=0, wrap=True)
+                detail.add_css_class("subtitle")
+                text_box.append(detail)
             switch = Gtk.Switch(active=cfg.flags[key], valign=Gtk.Align.CENTER)
             switch.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.switches[key] = switch
-            row.append(lbl)
+            row.append(text_box)
             row.append(switch)
             flags_list.append(row)
         root.append(flags_list)
@@ -149,6 +167,14 @@ class SettingsDialog(Gtk.Window):
             self.add_path_row(path, read_only=True)
 
     def _build_footer(self, root: Gtk.Box) -> None:
+        hint = Gtk.Label(
+            label="Değişiklikler uygulamanın bir sonraki açılışında geçerli olur.",
+            xalign=0,
+            wrap=True,
+        )
+        hint.add_css_class("subtitle")
+        root.append(hint)
+
         self.status = Gtk.Label(xalign=0, wrap=True, visible=False)
         self.status.add_css_class("error-banner")
         root.append(self.status)
@@ -173,26 +199,42 @@ class SettingsDialog(Gtk.Window):
         row.path = path
         try:
             is_dir = Path(path).is_dir()
+            exists = Path(path).exists()
         except OSError:
-            is_dir = False
-        icon_name = "folder-symbolic" if is_dir else "text-x-generic-symbolic"
+            is_dir = exists = False
+        if not exists:
+            icon_name = "dialog-warning-symbolic"
+        else:
+            icon_name = "folder-symbolic" if is_dir else "text-x-generic-symbolic"
         icon = Gtk.Image.new_from_icon_name(icon_name)
         icon.set_pixel_size(16)
         icon.add_css_class("status-off")
         row.append(icon)
 
-        path_lbl = Gtk.Label(
+        row.path_lbl = Gtk.Label(
             label=path,
             xalign=0,
             hexpand=True,
             ellipsize=Pango.EllipsizeMode.MIDDLE,
-            tooltip_text=path,
+            tooltip_text=path if exists else f"{path} (şu anda mevcut değil)",
         )
-        row.append(path_lbl)
+        if not exists:
+            row.path_lbl.add_css_class("missing-path")
+        row.append(row.path_lbl)
+        if not exists:
+            missing = Gtk.Label(
+                label="mevcut değil",
+                tooltip_text="Yol şu anda mevcut değil; çalıştırma sırasında atlanır",
+            )
+            missing.add_css_class("subtitle")
+            row.append(missing)
         row.ro_check = Gtk.CheckButton(
-            label="salt okunur",
+            label="Salt okunur",
             active=read_only,
             tooltip_text="Yolu salt okunur olarak bağla",
+        )
+        row.ro_check.update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"{path} salt okunur"]
         )
         row.append(row.ro_check)
         remove = Gtk.Button(
@@ -204,9 +246,14 @@ class SettingsDialog(Gtk.Window):
         remove.update_property(
             [Gtk.AccessibleProperty.LABEL], [f"{path} yolunu kaldır"]
         )
-        remove.connect("clicked", lambda _b: self.paths.remove(row.get_parent()))
+        remove.connect("clicked", lambda _b: self.remove_path(row))
         row.append(remove)
         self.paths.append(row)
+
+    def remove_path(self, row: Gtk.Box):
+        self.paths.remove(row.get_parent())
+        if self.status.get_visible() and row.path in self.status.get_text():
+            self._show_error("")
 
     def existing_paths(self) -> list[Gtk.Box]:
         rows, child = [], self.paths.get_first_child()
@@ -229,24 +276,50 @@ class SettingsDialog(Gtk.Window):
             except GLib.Error:
                 return
             path = gfile.get_path()
-            if path and path not in {r.path for r in self.existing_paths()}:
-                self.add_path_row(path, read_only=False)
-                self._show_error("")
+            if not path:
+                return
+            if path in {r.path for r in self.existing_paths()}:
+                self._show_error(f"Bu yol zaten listede: {path}")
+                return
+            self.add_path_row(path, read_only=False)
+            self._show_error("")
 
         (dialog.select_folder if pick_folder else dialog.open)(self, None, done)
 
     def on_save(self, _button):
+        self._show_error("")
         cfg = AppConfig()
         cfg.flags = {key: sw.get_active() for key, sw in self.switches.items()}
+        invalid_row = None
+        duplicate_rows: list[Gtk.Box] = []
+        seen: set[str] = set()
         for row in self.existing_paths():
             if not is_valid_path(row.path):
-                self._show_error(
-                    f"Geçersiz yol: {row.path}. Mutlak ve '..' içermeyen bir yol seçin."
-                )
-                return
+                row.path_lbl.add_css_class("invalid-path")
+                if invalid_row is None:
+                    invalid_row = row
+                continue
+            row.path_lbl.remove_css_class("invalid-path")
+            if row.path in seen:
+                row.path_lbl.add_css_class("invalid-path")
+                duplicate_rows.append(row)
+                continue
+            seen.add(row.path)
             (cfg.ro_paths if row.ro_check.get_active() else cfg.rw_paths).append(
                 row.path
             )
+        if invalid_row is not None:
+            self._show_error(
+                f"Geçersiz yol: {invalid_row.path}. Mutlak ve '..' içermeyen "
+                "bir yol seçin ya da satırı kaldırın."
+            )
+            return
+        if duplicate_rows:
+            self._show_error(
+                f"Aynı yol birden fazla kez listelenmiş: {duplicate_rows[0].path}. "
+                "Fazla satırı kaldırın."
+            )
+            return
         try:
             save_config(self.slug, cfg)
         except (OSError, ValueError) as err:
