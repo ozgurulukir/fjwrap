@@ -235,7 +235,7 @@ class Window(Gtk.ApplicationWindow):
     def _build_app_row(self, name: str, slug: str, wrapped: bool) -> Gtk.Box:
         row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
 
-        icon_name = "emblem-ok-symbolic" if wrapped else "dialog-warning-symbolic"
+        icon_name = "security-high-symbolic" if wrapped else "security-low-symbolic"
         status_icon = Gtk.Image.new_from_icon_name(icon_name)
         status_icon.set_pixel_size(16)
         status_icon.add_css_class("status-ok" if wrapped else "status-off")
