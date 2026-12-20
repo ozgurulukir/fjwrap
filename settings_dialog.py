@@ -310,8 +310,8 @@ class SettingsDialog(Gtk.Window):
             )
         if invalid_row is not None:
             self._show_error(
-                f"Geçersiz yol: {invalid_row.path}. Mutlak ve '..' içermeyen "
-                "bir yol seçin ya da satırı kaldırın."
+                f"Geçersiz yol: {invalid_row.path}. Mutlak, '..' içermeyen ve "
+                "ev dizini olmayan bir yol seçin ya da satırı kaldırın."
             )
             return
         if duplicate_rows:
