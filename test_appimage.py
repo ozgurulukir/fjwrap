@@ -7,7 +7,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import sandbox_config
 from sandbox_config import HOME, is_valid_path, slugify
 
 SCRIPT = Path(__file__).resolve().parent / "appimage"
@@ -97,6 +99,32 @@ class AppImageCliTest(unittest.TestCase):
         self.assertIn(str(app), argv)
         self.assertIn(f"--private={self.base}/sandbox/alpha", argv)
 
+    def test_sync_updates_only_related_desktop_entries(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        desktop_dir = self.base / "desktop"
+        handler = desktop_dir / "alpha-handler.desktop"
+        handler.write_text("[Desktop Entry]\nName=Alpha Handler\nExec=/old/alpha %U\n")
+        editor = desktop_dir / "editor.desktop"
+        editor_text = "[Desktop Entry]\nName=Alpha\nExec=/usr/bin/alpha-editor %U\n"
+        editor.write_text(editor_text)
+        not_alpha = desktop_dir / "not-alpha.desktop"
+        not_alpha_text = (
+            "[Desktop Entry]\nName=NotAlpha\nExec=/x/NotAlpha.AppImage %U\n"
+        )
+        not_alpha.write_text(not_alpha_text)
+        other = desktop_dir / "other.desktop"
+        other_text = "[Desktop Entry]\nName=Other\nExec=/other/Alpha.AppImage %U\n"
+        other.write_text(other_text)
+
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        wrapper = self.base / "bin/alpha"
+        self.assertIn(f'Exec="{wrapper}" %U', handler.read_text())
+        self.assertEqual(editor.read_text(), editor_text)
+        self.assertEqual(not_alpha.read_text(), not_alpha_text)
+        self.assertEqual(other.read_text(), other_text)
+
     def test_no_net_sets_wrapper_default(self):
         self.make_app("Alpha.AppImage")
         self.seed_icon("alpha")
@@ -151,11 +179,83 @@ class AppImageCliTest(unittest.TestCase):
         self.assertIn(f"--whitelist={self.base}/sandbox/alpha", argv)
         self.assertIn(f"--whitelist={self.base}/home/shared", argv)
         self.assertIn(f"--read-only={self.base}/home/ro", argv)
+        self.assertIn(f"--whitelist={self.base}/shared", argv)
+        self.assertIn(f"--read-write={self.base}/shared", argv)
         self.assertFalse(any(arg.startswith("--private=") for arg in argv))
         self.assertIn(f"HOME={self.base}/sandbox/alpha", argv)
         self.assertIn("Geçersiz yol atlandı: relative/path", run.stderr)
         self.assertIn("Yol yok, atlandı: /nonexistent", run.stderr)
         self.assertNotIn("relative/path", argv)
+
+    def test_home_aliases_are_not_shared(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        self.assertEqual(self.run_cli().returncode, 0)
+
+        home = self.base / "home"
+        (home / "shared").mkdir()
+        home_link = self.base / "home-link"
+        home_link.symlink_to(home, target_is_directory=True)
+        conf = self.base / "conf/alpha.conf"
+        conf.write_text(
+            "\n".join(
+                [
+                    f"path={home}/",
+                    f"path={home}/.",
+                    f"path={home_link}",
+                    f"path={home / 'shared'}",
+                    f"path={self.base}",
+                    "",
+                ]
+            )
+        )
+
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr.count("Ev dizininin tamamı paylaşılamaz"), 4)
+        self.assertIn(f"--whitelist={home / 'shared'}", argv)
+        self.assertNotIn(f"--whitelist={home}/", argv)
+        self.assertNotIn(f"--whitelist={home}/.", argv)
+        self.assertNotIn(f"--whitelist={home_link}", argv)
+        self.assertNotIn(f"--whitelist={self.base}", argv)
+
+    def test_wrapper_rejects_config_control_characters(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        self.assertEqual(self.run_cli().returncode, 0)
+        shared = self.base / "shared"
+        shared.mkdir()
+        conf = self.base / "conf/alpha.conf"
+
+        self.env["LC_ALL"] = "C"
+        for separator in ("\r", "\v", "\u2028", "\u0080", "\u0085"):
+            conf.write_bytes(
+                ("net=on\n" + f"path={shared}{separator}net=off\n").encode()
+            )
+            argv, run = self.run_wrapper("alpha")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Geçersiz yol atlandı", run.stderr)
+            self.assertNotIn("--net=none", argv)
+
+    def test_crlf_config_is_supported(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        self.assertEqual(self.run_cli().returncode, 0)
+        shared = self.base / "shared"
+        shared.mkdir()
+        conf = self.base / "conf/alpha.conf"
+        conf.write_bytes(b"net=off\r\n" + f"path={shared}\r\n".encode())
+
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--net=none", argv)
+        self.assertIn(f"--whitelist={shared}", argv)
+        self.assertIn(f"--read-write={shared}", argv)
+
+        conf.write_bytes(b"net=off\r")
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--net=none", argv)
 
     def test_remove_deletes_wrapper_and_restores_desktop(self):
         app = self.make_app("Alpha.AppImage")
@@ -302,9 +402,9 @@ class AppImageCliTest(unittest.TestCase):
         self.assertFalse((self.base / "bin/deep").exists())
 
     def test_desktop_exec_escapes_special_paths(self):
-        bin_dir = self.base / 'bin "quoted" %dir'
+        bin_dir = self.base / 'bin "quoted" %dir %U'
         self.env["BIN_DIR"] = str(bin_dir)
-        self.make_app("Weird.AppImage")
+        app = self.make_app("Weird.AppImage")
         self.seed_icon("weird")
 
         proc = self.run_cli()
@@ -316,6 +416,21 @@ class AppImageCliTest(unittest.TestCase):
         )
         self.assertIn('\\"quoted\\"', exec_line)
         self.assertIn("%%dir", exec_line)
+        self.assertIn("%%U", exec_line)
+
+        first_exec = exec_line
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        desktop = (self.base / "desktop/weird.desktop").read_text()
+        exec_line = next(
+            line for line in desktop.splitlines() if line.startswith("Exec=")
+        )
+        self.assertEqual(exec_line, first_exec)
+
+        proc = self.run_cli("--remove")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        desktop = (self.base / "desktop/weird.desktop").read_text()
+        self.assertIn(f'Exec="{app}" %U', desktop)
 
     def test_missing_apps_dir_fails(self):
         shutil.rmtree(self.base / "apps")
@@ -338,12 +453,95 @@ class SlugifyTest(unittest.TestCase):
         self.assertEqual(slugify("Uygulama.APPIMAGE"), "uygulama")
 
 
+class ListAppsTest(unittest.TestCase):
+    def test_duplicate_order_matches_cli_byte_sort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apps = root / "apps"
+            (apps / "sub").mkdir(parents=True)
+            (apps / "video.AppImage").write_bytes(b"\0" * 8 + b"AI")
+            (apps / "sub/video.appimage").write_bytes(b"\0" * 8 + b"AI")
+            with (
+                patch.object(sandbox_config, "APPS_DIR", apps),
+                patch.object(sandbox_config, "BIN_DIR", root / "bin"),
+            ):
+                listed = sandbox_config.list_apps()
+            self.assertEqual(
+                [name for name, _slug, _wrapped in listed], ["video.appimage"]
+            )
+
+
+class ConfigFileTest(unittest.TestCase):
+    def test_line_breaks_cannot_inject_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            with (
+                patch.object(sandbox_config, "CONFIG_DIR", root),
+                patch.object(sandbox_config, "HOME", home),
+            ):
+                for separator in ("\r", "\v", "\u2028", "\u0080", "\u0085"):
+                    (root / "alpha.conf").write_bytes(
+                        ("net=on\n" + f"path=/tmp/ok{separator}net=off\n").encode()
+                    )
+                    cfg = sandbox_config.load_config("alpha")
+                    self.assertTrue(cfg.flags["net"], repr(separator))
+                    self.assertEqual(cfg.rw_paths, [], repr(separator))
+
+    def test_crlf_config_is_supported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            shared = root / "shared"
+            home.mkdir()
+            shared.mkdir()
+            with (
+                patch.object(sandbox_config, "CONFIG_DIR", root),
+                patch.object(sandbox_config, "HOME", home),
+            ):
+                (root / "alpha.conf").write_bytes(
+                    b"net=off\r\n" + f"path={shared}\r\n".encode()
+                )
+                cfg = sandbox_config.load_config("alpha")
+                self.assertFalse(cfg.flags["net"])
+                self.assertEqual(cfg.rw_paths, [str(shared)])
+
+                (root / "alpha.conf").write_bytes(b"net=off\r")
+                cfg = sandbox_config.load_config("alpha")
+                self.assertFalse(cfg.flags["net"])
+
+
 class PathRulesTest(unittest.TestCase):
     def test_rejects_relative_traversal_and_home(self):
         self.assertFalse(is_valid_path("relative/path"))
         self.assertFalse(is_valid_path("/tmp/../etc"))
         self.assertFalse(is_valid_path(str(HOME)))
         self.assertTrue(is_valid_path(str(HOME / "shared")))
+
+    def test_rejects_home_aliases_and_config_controls(self):
+        values = (
+            str(HOME) + "/",
+            str(HOME) + "/.",
+            str(HOME.parent),
+            "/",
+            "/tmp/bad\rnet=off",
+            "/tmp/bad\x00net=off",
+            "/tmp/bad\u2028net=off",
+            "/tmp/bad\u0080net=off",
+        )
+        for value in values:
+            self.assertFalse(is_valid_path(value), repr(value))
+
+    def test_rejects_symlink_to_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            link = root / "home-link"
+            link.symlink_to(home, target_is_directory=True)
+            with patch.object(sandbox_config, "HOME", home):
+                self.assertFalse(is_valid_path(str(link)))
 
 
 if __name__ == "__main__":

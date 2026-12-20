@@ -12,7 +12,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from sandbox_config import list_apps  # noqa: E402
+from sandbox_config import APPS_DIR, list_apps  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent / "appimage"
@@ -199,7 +199,7 @@ class Window(Gtk.ApplicationWindow):
         heading = Gtk.Label(label="Uygulamalar", xalign=0, hexpand=True)
         heading.add_css_class("section-title")
         header.append(heading)
-        hint = Gtk.Label(label="~/Applications")
+        hint = Gtk.Label(label=str(APPS_DIR))
         hint.add_css_class("subtitle")
         header.append(hint)
         root.append(header)
@@ -229,7 +229,7 @@ class Window(Gtk.ApplicationWindow):
         self._empty_placeholder = _make_empty_placeholder(
             "folder-symbolic",
             "AppImage bulunamadı",
-            "Uygulamalarınızı ~/Applications klasörüne ekleyip yenileyin.",
+            f"Uygulamalarınızı {APPS_DIR} klasörüne ekleyip yenileyin.",
         )
         self._no_match_placeholder = _make_empty_placeholder(
             "system-search-symbolic",
@@ -607,6 +607,7 @@ class Window(Gtk.ApplicationWindow):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    errors="replace",
                 )
                 for line in proc.stdout or ():
                     GLib.idle_add(self.append_log, line)

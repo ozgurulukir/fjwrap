@@ -35,19 +35,34 @@ net=on sound=on gpu=on devices=on caps_drop=off seccomp=off
 [ "$DEFAULT_NO_NET" -eq 1 ] && net=off
 rw_paths=() ro_paths=()
 
+# Config karakter kuralları locale'dan bağımsız byte kalıpları kullanır.
+config_controls=$'[\x01-\x1f\x7f]'
+config_c1=$'\xc2'[$'\x80'-$'\x9f']
+HOME_REAL="$(cd -- "$HOME" 2>/dev/null && pwd -P)" || HOME_REAL="$HOME"
+is_home_or_parent_path() {
+    local path="$1" path_real
+    [ -d "$path" ] || return 1
+    path_real="$(cd -- "$path" 2>/dev/null && pwd -P)" || return 1
+    [ "$path_real" = "$HOME_REAL" ] && return 0
+    [ "$path_real" = / ] || [[ "$HOME_REAL" == "$path_real"/* ]]
+}
+
 if [ -r "$CONF" ]; then
     while IFS='=' read -r key val || [ -n "$key" ]; do
+        val=${val%$'\r'}
         case "$key" in
             net | sound | gpu | devices | caps_drop | seccomp)
                 [ "$val" = on ] || [ "$val" = off ] && printf -v "$key" '%s' "$val"
                 ;;
             path | ropath)
-                if [[ "$val" != /* || "$val" == *"/../"* || "$val" == */.. ]]; then
+                if [[ "$val" != /* || "$val" == *"/../"* || "$val" == */.. ||
+                      "$val" == *$config_controls* || "$val" == *$config_c1* ||
+                      "$val" == *$'\xe2\x80\xa8'* || "$val" == *$'\xe2\x80\xa9'* ]]; then
                     echo "Geçersiz yol atlandı: $val" >&2
+                elif is_home_or_parent_path "$val"; then
+                    echo "Ev dizininin tamamı paylaşılamaz, atlandı: $val" >&2
                 elif [ ! -e "$val" ]; then
                     echo "Yol yok, atlandı: $val" >&2
-                elif [ "$val" = "$HOME" ]; then
-                    echo "Ev dizininin tamamı paylaşılamaz, atlandı: $val" >&2
                 elif [ "$key" = path ]; then
                     rw_paths+=("$val")
                 else
@@ -75,9 +90,12 @@ FJ=(--appimage --noprofile --private-tmp)
 
 # Ev dizini altındaki ek yollar --private ile birleşemez: bu durumda ev dizini
 # gerçek yollarıyla kalır (yalnızca izinli yollar görünür) ve HOME sandbox'a yönlenir.
+original_home="$HOME"
 home_paths=()
+tmp_paths=()
 for p in "${rw_paths[@]}" "${ro_paths[@]}"; do
-    [[ "$p" == "$HOME"/* ]] && home_paths+=("$p")
+    [[ "$p" == "$original_home"/* ]] && home_paths+=("$p")
+    [[ "$p" == /tmp || "$p" == /tmp/* ]] && tmp_paths+=("$p")
 done
 
 if [ "${#home_paths[@]}" -gt 0 ]; then
@@ -87,6 +105,16 @@ if [ "${#home_paths[@]}" -gt 0 ]; then
 else
     FJ+=(--private="$SANDBOX_DIR")
 fi
+# --private-tmp /tmp'i gizler; seçili /tmp yollarını ayrıca whitelist ile aç.
+for p in "${tmp_paths[@]}"; do
+    [[ "$p" == "$original_home"/* ]] && continue
+    is_home_or_parent_path "$p" && continue
+    FJ+=(--whitelist="$p")
+done
+for p in "${rw_paths[@]}"; do
+    [[ "$p" == "$original_home"/* ]] && continue
+    FJ+=(--read-write="$p")
+done
 for p in "${ro_paths[@]}"; do FJ+=(--read-only="$p"); done
 
 exec firejail "${FJ[@]}" "$TARGET_APP" "$@"
@@ -188,14 +216,14 @@ def matching_selectors(app: Path, slug: str, selectors: list[str]) -> set[str]:
         return matched
     try:
         resolved = app.resolve()
-    except OSError as err:
+    except (OSError, RuntimeError) as err:
         print(f"Uygulama yolu çözümlenemedi: {app} ({err})", file=sys.stderr)
         return matched
     for selector in unresolved:
         try:
             if Path(selector).expanduser().resolve() == resolved:
                 matched.add(selector)
-        except OSError as err:
+        except (OSError, RuntimeError) as err:
             print(f"Seçim çözümlenemedi: {selector} ({err})", file=sys.stderr)
     return matched
 
@@ -250,6 +278,7 @@ def _squashfs_offset(app: Path) -> int | None:
             text=True,
             errors="replace",
             check=False,
+            env={**os.environ, "LC_ALL": "C"},
         ).stdout
     except OSError:
         return None
@@ -349,7 +378,6 @@ def extract_icon(app: Path, slug: str) -> str:
                 print(f"İkon kopyalanamadı: {dest}", file=sys.stderr)
             else:
                 return slug
-            break
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return ""
@@ -361,10 +389,35 @@ def _desktop_text(value: str) -> str:
     return cleaned.replace("\\", "\\\\")
 
 
+def _desktop_exec_value(value: str) -> str:
+    return _desktop_text(value).replace('"', '\\"').replace("%", "%%")
+
+
 def desktop_exec_arg(path: Path) -> str:
     """Exec satırı için yolu çift tırnaklar ve alan kodu kaçışlarını uygular."""
-    value = _desktop_text(str(path)).replace('"', '\\"').replace("%", "%%")
-    return f'"{value}"'
+    return f'"{_desktop_exec_value(str(path))}"'
+
+
+def desktop_field_codes(exec_line: str) -> list[str]:
+    """Gerçek Exec alan kodlarını döndürür; kaçışlı %% çiftlerini atlar."""
+    codes: list[str] = []
+    index = 0
+    while index < len(exec_line):
+        char = exec_line[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "%" and index + 1 < len(exec_line):
+            next_char = exec_line[index + 1]
+            if next_char == "%":
+                index += 2
+                continue
+            if next_char in "fFuUdDnNickvm":
+                codes.append(exec_line[index : index + 2])
+                index += 2
+                continue
+        index += 1
+    return codes
 
 
 def create_desktop_entry(slug: str, wrapper: Path, app_name: str, app: Path) -> None:
@@ -372,7 +425,7 @@ def create_desktop_entry(slug: str, wrapper: Path, app_name: str, app: Path) -> 
     if desktop_file.exists():
         return
     icon = extract_icon(app, slug)
-    icon_line = f"Icon={icon}" if icon else ""
+    icon_line = f"Icon={icon}\n" if icon else ""
     content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -380,7 +433,7 @@ def create_desktop_entry(slug: str, wrapper: Path, app_name: str, app: Path) -> 
         f"Exec={desktop_exec_arg(wrapper)} %U\n"
         "Terminal=false\n"
         "Categories=Utility;\n"
-        f"{icon_line}\n"
+        f"{icon_line}"
     )
     _atomic_write(desktop_file, content, 0o644)
     print(f"GNOME kısayolu oluşturuldu: {desktop_file}")
@@ -388,9 +441,20 @@ def create_desktop_entry(slug: str, wrapper: Path, app_name: str, app: Path) -> 
 
 def exec_references_slug(line: str, slug: str) -> bool:
     """Exec satırında slug tam bir yol bileşeni olarak geçiyor mu?"""
-    return (
-        line.endswith(f"/{slug}") or line.endswith(f"/{slug} ") or f'/{slug}"' in line
-    )
+    if not slug:
+        return False
+    pattern = rf"(?<=/){re.escape(slug)}(?=[\"\s]|$)"
+    return re.search(pattern, line) is not None
+
+
+def exec_references_path(line: str, path: Path) -> bool:
+    """Exec satırının tam yolunu ham veya Desktop-kaçışlı biçimde denetler."""
+    value = str(path)
+    for candidate in {value, _desktop_exec_value(value)}:
+        pattern = rf"(?<=[=\s\"']){re.escape(candidate)}(?=[\"\s]|$)"
+        if re.search(pattern, line):
+            return True
+    return False
 
 
 def _replace_exec(desktop_file: Path, lines: list[str], new_exec: str) -> None:
@@ -414,7 +478,6 @@ def _replace_exec(desktop_file: Path, lines: list[str], new_exec: str) -> None:
 def sync_gnome_desktop(
     slug: str,
     wrapper: Path,
-    target_base: str,
     app_name: str,
     exec_cmd: str,
     app: Path,
@@ -433,14 +496,21 @@ def sync_gnome_desktop(
         name_line = next((line for line in lines if line.startswith("Name=")), "")
         name_val = name_line[len("Name=") :]
 
-        if (
+        name_slug = slugify(name_val)
+        file_matches = (
             desktop_file.stem == slug
-            or slugify(name_val) == slug
-            or target_base in exec_line
-            or exec_references_slug(exec_line, slug)
-        ):
+            or name_slug == slug
+            or desktop_file.stem.startswith(f"{slug}-")
+            or name_slug.startswith(f"{slug}-")
+        )
+        exec_matches = (
+            exec_references_path(exec_line, app)
+            or exec_references_path(exec_line, wrapper)
+            or (file_matches and exec_references_slug(exec_line, slug))
+        )
+        if exec_matches or (not exec_line and file_matches):
             matched = True
-            field_codes = " ".join(re.findall(r"%[fFuUdDnNickvm]", exec_line))
+            field_codes = " ".join(desktop_field_codes(exec_line))
             new_exec = f"Exec={exec_cmd}"
             if field_codes:
                 new_exec += f" {field_codes}"
@@ -497,7 +567,7 @@ def main() -> int:
 
         if REMOVE:
             if remove_wrapper(wrapper):
-                sync_gnome_desktop(slug, wrapper, base, "", desktop_exec_arg(app), app)
+                sync_gnome_desktop(slug, wrapper, "", desktop_exec_arg(app), app)
                 found += 1
             else:
                 skipped += 1
@@ -525,7 +595,6 @@ def main() -> int:
         sync_gnome_desktop(
             slug,
             wrapper,
-            base,
             strip_appimage_suffix(base),
             desktop_exec_arg(wrapper),
             app,

@@ -12,6 +12,27 @@ BIN_DIR = Path(os.environ.get("BIN_DIR", HOME / ".local/bin"))
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", HOME / ".config/appimage-sandbox"))
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
+
+def _has_forbidden_config_chars(value: str) -> bool:
+    return any(
+        ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029"
+        for char in value
+    )
+
+
+def _is_home_or_parent_path(value: str) -> bool:
+    try:
+        path = Path(value).resolve()
+        home = HOME.resolve()
+        return path == home or home.is_relative_to(path)
+    except (OSError, RuntimeError, ValueError):
+        path = os.path.normpath(value)
+        home = os.path.normpath(str(HOME))
+        if path == "/":
+            return True
+        return path == home or home.startswith(path + "/")
+
+
 # anahtar -> (arayüz etiketi, varsayılan). "on" = özellik açık/izinli.
 FLAGS: dict[str, tuple[str, bool]] = {
     "net": ("Ağ erişimine izin ver", True),
@@ -78,7 +99,8 @@ def is_wrapper(path: Path) -> bool:
 
 def list_apps() -> list[tuple[str, str, bool]]:
     """(dosya adı, slug, sarmalayıcı var mı) üçlülerini döndürür."""
-    paths = sorted(APPS_DIR.glob("*")) + sorted(APPS_DIR.glob("*/*"))
+    paths = list(APPS_DIR.glob("*")) + list(APPS_DIR.glob("*/*"))
+    paths.sort(key=lambda path: os.fsencode(str(path)))
     apps: dict[str, tuple[str, str, bool]] = {}
     for p in paths:
         slug = slugify(p.name)
@@ -94,21 +116,25 @@ def config_path(slug: str) -> Path:
 
 
 def is_valid_path(value: str) -> bool:
-    """Sarmalayıcının kabul ettiği yol kuralları: mutlak, '..' yok, ev dizini değil."""
+    """Kontrol karakteri, '..' ve HOME kapsamasını reddeden mutlak yol kuralı."""
     return (
         value.startswith("/")
-        and "\n" not in value
+        and not _has_forbidden_config_chars(value)
         and "/../" not in value
         and not value.endswith("/..")
-        and value != str(HOME)
+        and not _is_home_or_parent_path(value)
     )
 
 
 def load_config(slug: str) -> AppConfig:
     cfg = AppConfig()
     try:
-        lines = config_path(slug).read_text(encoding="utf-8").splitlines()
-    except OSError:
+        with config_path(slug).open("r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        if text.endswith("\r"):
+            text = text[:-1]
+        lines = text.replace("\r\n", "\n").split("\n")
+    except (OSError, UnicodeError):
         return cfg
     for line in lines:
         key, _, val = line.partition("=")
@@ -129,6 +155,10 @@ def save_config(slug: str, cfg: AppConfig) -> None:
     lines += [f"ropath={p}" for p in dict.fromkeys(cfg.ro_paths) if is_valid_path(p)]
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=f"{slug}.", suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, config_path(slug))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp, config_path(slug))
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
