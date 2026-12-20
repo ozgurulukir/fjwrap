@@ -181,6 +181,82 @@ class AppImageCliTest(unittest.TestCase):
         self.assertTrue((self.base / "bin/dup").is_file())
         self.assertFalse((self.base / "bin/not-an-app").exists())
 
+    def test_selectors_limit_install_to_matching_apps(self):
+        self.make_app("Alpha.AppImage")
+        beta = self.make_app("Beta Tool.AppImage")
+        self.seed_icon("alpha")
+        self.seed_icon("beta-tool")
+
+        proc = self.run_cli("alpha")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.base / "bin/alpha").is_file())
+        self.assertFalse((self.base / "bin/beta-tool").exists())
+        self.assertTrue((self.base / "desktop/alpha.desktop").is_file())
+        self.assertFalse((self.base / "desktop/beta-tool.desktop").exists())
+
+        proc = self.run_cli("--no-net", beta.name)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.base / "bin/beta-tool").is_file())
+        argv, run = self.run_wrapper("beta-tool")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--net=none", argv)
+
+    def test_selector_can_target_shadowed_duplicate(self):
+        self.make_app("Dup.AppImage")
+        second = self.make_app("dup.appimage", subdir="sub")
+        self.seed_icon("dup")
+
+        proc = self.run_cli(str(second))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        wrapper = self.base / "bin/dup"
+        self.assertTrue(wrapper.is_file())
+        self.assertIn(str(second), wrapper.read_text())
+
+    def test_selector_limits_remove_to_matching_apps(self):
+        app = self.make_app("Alpha.AppImage")
+        self.make_app("Beta.AppImage")
+        self.seed_icon("alpha")
+        self.seed_icon("beta")
+        self.assertEqual(self.run_cli().returncode, 0)
+
+        proc = self.run_cli("--remove", "alpha")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.base / "bin/alpha").exists())
+        self.assertTrue((self.base / "bin/beta").is_file())
+        self.assertIn(
+            f'Exec="{app}" %U',
+            (self.base / "desktop/alpha.desktop").read_text(),
+        )
+        self.assertIn(
+            f'Exec="{self.base}/bin/beta" %U',
+            (self.base / "desktop/beta.desktop").read_text(),
+        )
+
+    def test_unknown_selector_fails(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+
+        for args in (("missing",), ("--remove", "missing")):
+            proc = self.run_cli(*args)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Seçimle eşleşen uygulama bulunamadı", proc.stderr)
+        self.assertFalse((self.base / "bin/alpha").exists())
+
+    def test_no_net_and_remove_are_mutually_exclusive(self):
+        proc = self.run_cli("--no-net", "--remove")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("birlikte kullanılamaz", proc.stderr)
+
+    def test_selected_foreign_wrapper_remove_fails(self):
+        self.make_app("Foreign.AppImage")
+        foreign = self.base / "bin/foreign"
+        foreign.write_text("#!/bin/sh\nexit 0\n")
+
+        proc = self.run_cli("--remove", "foreign")
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue(foreign.is_file())
+        self.assertIn("atlanan: 1", proc.stdout)
+
     def test_foreign_wrapper_is_not_overwritten(self):
         self.make_app("Foreign.AppImage")
         foreign = self.base / "bin/foreign"

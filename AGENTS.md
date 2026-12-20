@@ -5,8 +5,8 @@ bağımlılık yöneticisi/README yok. Arayüz metinleri ve yorumlar Türkçe, t
 
 ## Dosyalar
 
-- `appimage` — Python CLI (uzantısız, çalıştırılabilir shebang: `./appimage` veya `python3 appimage`). `~/Applications` altındaki AppImage'ları tarar, `~/.local/bin/<slug>` sarmalayıcıları üretir, GNOME `.desktop` kısayollarını günceller/oluşturur. `--no-net`, `--remove`, `-h` seçenekleri. Ürettiği çalışma anı sarmalayıcısı bash'tir.
-- `appimage-gui` — GTK4 arayüz (Python, çalıştırılabilir shebang). `appimage` CLI'ını çağırır, uygulamaları listeler, ayar penceresini açar.
+- `appimage` — Python CLI (uzantısız, çalıştırılabilir shebang: `./appimage` veya `python3 appimage`). `~/Applications` altındaki AppImage'ları tarar, `~/.local/bin/<slug>` sarmalayıcıları üretir, GNOME `.desktop` kısayollarını günceller/oluşturur. `--no-net`, `--remove`, `-h` seçenekleri ve isteğe bağlı uygulama seçimleri (yol, dosya adı veya slug). Ürettiği çalışma anı sarmalayıcısı bash'tir.
+- `appimage-gui` — GTK4 arayüz (Python, çalıştırılabilir shebang). `appimage` CLI'ını çağırır, uygulamaları listeler, seçilenler için kurulum/kaldırma başlatır, ayar penceresini açar.
 - `sandbox_config.py` — paylaşılan `.conf` biçimi, uygulama listesi, slugify, AppImage/sarmalayıcı tespiti. Hem GUI hem `appimage` CLI'ı ile ortak sözleşme.
 - `settings_dialog.py` — uygulama başına firejail ayarları penceresi (GTK4).
 - `test_appimage.py` — `appimage` CLI'ı için stdlib `unittest` uçtan uca testleri; tüm dizinleri geçici bir yere yönlendirir.

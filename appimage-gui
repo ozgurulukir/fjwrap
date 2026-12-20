@@ -143,6 +143,10 @@ class Window(Gtk.ApplicationWindow):
         self.set_default_size(680, 660)
         self.set_size_request(520, 460)
         self._apps: list[tuple[str, str, bool]] = []
+        self._selected: set[str] = set()
+        self._visible_slugs: list[str] = []
+        self._row_checks: dict[str, Gtk.CheckButton] = {}
+        self._syncing_selection = False
         self._busy = False
         self._info_timer = 0
         self._build_headerbar()
@@ -200,15 +204,27 @@ class Window(Gtk.ApplicationWindow):
         header.append(hint)
         root.append(header)
 
+        search_row = Gtk.Box(spacing=8)
         self.search_entry = Gtk.SearchEntry(
             placeholder_text="Uygulama ara…",
             tooltip_text="Uygulama adı veya slug ile filtrele (Ctrl+F)",
+            hexpand=True,
         )
         self.search_entry.update_property(
             [Gtk.AccessibleProperty.LABEL], ["Uygulamalarda ara"]
         )
         self.search_entry.connect("search-changed", lambda _e: self._populate_apps())
-        root.append(self.search_entry)
+        search_row.append(self.search_entry)
+
+        self.select_all_btn = Gtk.CheckButton(
+            label="Tümünü seç", valign=Gtk.Align.CENTER
+        )
+        self.select_all_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["Görünen tüm uygulamaları seç"]
+        )
+        self.select_all_btn.connect("toggled", self._on_select_all_toggled)
+        search_row.append(self.select_all_btn)
+        root.append(search_row)
 
         self._empty_placeholder = _make_empty_placeholder(
             "folder-symbolic",
@@ -299,7 +315,8 @@ class Window(Gtk.ApplicationWindow):
         buf = self.log.get_buffer()
         self._log_end_mark = buf.create_mark("end", buf.get_end_iter(), False)
         buf.connect(
-            "changed", lambda b: self.clear_log_btn.set_sensitive(b.get_char_count() > 0)
+            "changed",
+            lambda b: self.clear_log_btn.set_sensitive(b.get_char_count() > 0),
         )
         log_scroll = Gtk.ScrolledWindow(child=self.log)
         log_scroll.add_css_class("log-card")
@@ -308,6 +325,12 @@ class Window(Gtk.ApplicationWindow):
 
     def _build_app_row(self, name: str, slug: str, wrapped: bool) -> Gtk.Box:
         row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+
+        check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+        check.update_property([Gtk.AccessibleProperty.LABEL], [f"{name} seç"])
+        check.connect("toggled", self._on_app_toggled, slug)
+        self._row_checks[slug] = check
+        row.append(check)
 
         icon_name = "security-high-symbolic" if wrapped else "security-low-symbolic"
         status_icon = Gtk.Image.new_from_icon_name(icon_name)
@@ -320,7 +343,9 @@ class Window(Gtk.ApplicationWindow):
         status_icon.update_property([Gtk.AccessibleProperty.LABEL], [status_text])
         row.append(status_icon)
 
-        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        text_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True
+        )
         name_lbl = Gtk.Label(
             label=name,
             xalign=0,
@@ -342,9 +367,7 @@ class Window(Gtk.ApplicationWindow):
 
         settings = Gtk.Button(label="Ayarlar…", valign=Gtk.Align.CENTER)
         settings.set_tooltip_text(f"{name} için sandbox ayarları")
-        settings.update_property(
-            [Gtk.AccessibleProperty.LABEL], [f"{name} ayarları"]
-        )
+        settings.update_property([Gtk.AccessibleProperty.LABEL], [f"{name} ayarları"])
         settings.connect("clicked", self.on_settings, name, slug)
         row.append(settings)
         return row
@@ -357,12 +380,15 @@ class Window(Gtk.ApplicationWindow):
 
     def _populate_apps(self):
         query = _fold(self.search_entry.get_text().strip())
+        self._selected.intersection_update(slug for _n, slug, _w in self._apps)
+        self._row_checks.clear()
         self.apps_list.remove_all()
         visible = [
             app
             for app in self._apps
             if not query or query in _fold(app[0]) or query in _fold(app[1])
         ]
+        self._visible_slugs = [slug for _name, slug, _wrapped in visible]
         placeholder = (
             self._no_match_placeholder
             if self._apps and not visible
@@ -371,6 +397,7 @@ class Window(Gtk.ApplicationWindow):
         self.apps_list.set_placeholder(placeholder)
         for name, slug, wrapped in visible:
             self.apps_list.append(self._build_app_row(name, slug, wrapped))
+        self._sync_row_checks()
 
         total = len(self._apps)
         done = self._wrapped_count()
@@ -387,30 +414,113 @@ class Window(Gtk.ApplicationWindow):
     def _wrapped_count(self) -> int:
         return sum(1 for _n, _s, wrapped in self._apps if wrapped)
 
+    def _selected_wrapped_slugs(self) -> list[str]:
+        return [
+            slug
+            for _name, slug, wrapped in self._apps
+            if wrapped and slug in self._selected
+        ]
+
+    def _on_app_toggled(self, button: Gtk.CheckButton, slug: str) -> None:
+        if self._syncing_selection:
+            return
+        if button.get_active():
+            self._selected.add(slug)
+        else:
+            self._selected.discard(slug)
+        self._update_sensitivity()
+
+    def _on_select_all_toggled(self, button: Gtk.CheckButton) -> None:
+        if self._syncing_selection:
+            return
+        visible = set(self._visible_slugs)
+        if button.get_active():
+            self._selected.update(visible)
+        else:
+            self._selected.difference_update(visible)
+        self._sync_row_checks()
+        self._update_sensitivity()
+
+    def _sync_row_checks(self) -> None:
+        self._syncing_selection = True
+        try:
+            for slug, check in self._row_checks.items():
+                check.set_active(slug in self._selected)
+        finally:
+            self._syncing_selection = False
+
+    def _update_select_all_state(self) -> None:
+        visible = self._visible_slugs
+        selected = sum(1 for slug in visible if slug in self._selected)
+        self._syncing_selection = True
+        try:
+            if visible and selected == len(visible):
+                self.select_all_btn.set_inconsistent(False)
+                self.select_all_btn.set_active(True)
+            elif selected:
+                self.select_all_btn.set_active(False)
+                self.select_all_btn.set_inconsistent(True)
+            else:
+                self.select_all_btn.set_inconsistent(False)
+                self.select_all_btn.set_active(False)
+        finally:
+            self._syncing_selection = False
+
+    @staticmethod
+    def _action_tip(count: int, idle: bool, empty: str, ready: str) -> str:
+        if count == 0:
+            return empty
+        if not idle:
+            return "İşlem sürüyor…"
+        return ready
+
     def _update_sensitivity(self):
         idle = not self._busy
         has_apps = bool(self._apps)
-        wrapped = self._wrapped_count()
-        self.install_btn.set_sensitive(idle and has_apps)
-        if not has_apps:
-            install_tip = "Kurulacak AppImage bulunamadı"
-        elif not idle:
-            install_tip = "İşlem sürüyor…"
-        else:
-            install_tip = None
-        self.install_btn.set_tooltip_text(install_tip)
-        self.remove_btn.set_sensitive(idle and wrapped > 0)
-        if wrapped == 0:
-            remove_tip = "Kaldırılacak sarmalayıcı yok"
-        elif not idle:
-            remove_tip = "İşlem sürüyor…"
-        else:
-            remove_tip = "Tüm sarmalayıcıları kaldır"
-        self.remove_btn.set_tooltip_text(remove_tip)
+        selected = len(self._selected)
+        selected_wrapped = len(self._selected_wrapped_slugs())
+
+        self.install_btn.set_label(
+            "Kur / Güncelle" + (f" ({selected})" if selected else "")
+        )
+        self.install_btn.set_sensitive(idle and selected > 0)
+        self.install_btn.set_tooltip_text(
+            self._action_tip(
+                selected,
+                idle,
+                "Önce listeden uygulama seçin",
+                "Seçilen uygulamaların sarmalayıcılarını kurar veya günceller",
+            )
+        )
+
+        self.remove_btn.set_label(
+            "Sarmalayıcıları Kaldır"
+            + (f" ({selected_wrapped})" if selected_wrapped else "")
+        )
+        self.remove_btn.set_sensitive(idle and selected_wrapped > 0)
+        self.remove_btn.set_tooltip_text(
+            self._action_tip(
+                selected_wrapped,
+                idle,
+                "Seçilenler arasında kaldırılacak sarmalayıcı yok",
+                "Seçilen uygulamaların sarmalayıcılarını kaldırır",
+            )
+        )
+
         self.refresh_btn.set_sensitive(idle)
         self.no_net.set_sensitive(idle)
         self.search_entry.set_sensitive(idle and has_apps)
+        self.select_all_btn.set_sensitive(idle and bool(self._visible_slugs))
+        self.select_all_btn.set_tooltip_text(
+            self._action_tip(
+                len(self._visible_slugs),
+                idle,
+                "Seçilecek uygulama yok",
+                "Aramayla görünen tüm uygulamaları seçer",
+            )
+        )
         self.apps_list.set_sensitive(idle)
+        self._update_select_all_state()
 
     def _install_shortcuts(self):
         controller = Gtk.ShortcutController()
@@ -473,6 +583,10 @@ class Window(Gtk.ApplicationWindow):
         buf.set_text("")
         buf.move_mark(self._log_end_mark, buf.get_end_iter())
 
+    def _clear_selection(self) -> None:
+        self._selected.clear()
+        self._sync_row_checks()
+
     def set_busy(self, busy: bool):
         self._busy = busy
         self._update_sensitivity()
@@ -499,6 +613,7 @@ class Window(Gtk.ApplicationWindow):
                 code = proc.wait()
                 GLib.idle_add(self.append_log, f"Bitti (çıkış kodu {code})\n\n")
                 if code == 0:
+                    GLib.idle_add(self._clear_selection)
                     GLib.idle_add(self.show_message, "İşlem tamamlandı.")
                 else:
                     GLib.idle_add(
@@ -517,11 +632,18 @@ class Window(Gtk.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_install(self, _button):
-        self.run_script(["--no-net"] if self.no_net.get_active() else [])
+        slugs = sorted(self._selected)
+        if not slugs:
+            return
+        args = ["--no-net"] if self.no_net.get_active() else []
+        self.run_script([*args, *slugs])
 
     def on_remove(self, _button):
+        slugs = sorted(self._selected_wrapped_slugs())
+        if not slugs:
+            return
         dialog = Gtk.AlertDialog(
-            message="Tüm sarmalayıcılar kaldırılsın mı?",
+            message=f"Seçilen {len(slugs)} sarmalayıcı kaldırılsın mı?",
             detail="Kısayollar doğrudan AppImage'e döner. Sandbox verisi korunur.",
             buttons=["İptal", "Kaldır"],
             cancel_button=0,
@@ -534,7 +656,7 @@ class Window(Gtk.ApplicationWindow):
             except GLib.Error:
                 return
             if choice == 1:
-                self.run_script(["--remove"])
+                self.run_script(["--remove", *slugs])
 
         dialog.choose(self, None, on_done)
 

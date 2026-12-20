@@ -96,11 +96,13 @@ exec firejail "${FJ[@]}" "$TARGET_APP" "$@"
 def usage(stream=sys.stdout) -> None:
     prog = Path(sys.argv[0]).name
     print(
-        f"""Kullanım: {prog} [--no-net | --remove]
+        f"""Kullanım: {prog} [--no-net | --remove] [UYGULAMA ...]
 
   --no-net   Üretilen sarmalayıcılar varsayılan olarak ağ erişimini kapatır
   --remove   Sarmalayıcıları siler, kısayolları doğrudan AppImage'e geri çevirir
-             (sandbox verisi ~/.sandboxes altında korunur)
+             (sandbox verisi ~/.sandboxes altında korunur; UYGULAMA verilirse
+             yalnızca seçilenler işlenir)
+  UYGULAMA   Yalnızca bu uygulamaları işle (yol, dosya adı veya slug)
   -h, --help Bu yardımı gösterir
 
 Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
@@ -109,20 +111,29 @@ Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (appimage-gui ile
     )
 
 
-def parse_args() -> None:
+def parse_args() -> list[str]:
+    """Seçenekleri işler; kalan konumsal uygulama seçimlerini döndürür."""
     global NO_NET, REMOVE
-    arg = sys.argv[1] if len(sys.argv) > 1 else ""
-    if arg == "--no-net":
-        NO_NET = 1
-    elif arg == "--remove":
-        REMOVE = 1
-    elif arg in ("-h", "--help"):
-        usage()
-        sys.exit(0)
-    elif arg:
-        print(f"Bilinmeyen seçenek: {arg}", file=sys.stderr)
+    selectors: list[str] = []
+    for arg in sys.argv[1:]:
+        if arg == "--no-net":
+            NO_NET = 1
+        elif arg == "--remove":
+            REMOVE = 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        elif arg.startswith("-"):
+            print(f"Bilinmeyen seçenek: {arg}", file=sys.stderr)
+            usage(sys.stderr)
+            sys.exit(2)
+        else:
+            selectors.append(arg)
+    if NO_NET and REMOVE:
+        print("--no-net ve --remove birlikte kullanılamaz", file=sys.stderr)
         usage(sys.stderr)
         sys.exit(2)
+    return selectors
 
 
 def check_environment() -> None:
@@ -165,6 +176,28 @@ def iter_appimages() -> list[Path]:
     # seçim yerel ayardan bağımsız olsun.
     found.sort(key=lambda path: os.fsencode(str(path)))
     return found
+
+
+def matching_selectors(app: Path, slug: str, selectors: list[str]) -> set[str]:
+    """Bu uygulamayla eşleşen seçimleri döndürür."""
+    matched = {
+        selector for selector in selectors if selector in (slug, app.name, str(app))
+    }
+    unresolved = [selector for selector in selectors if selector not in matched]
+    if not unresolved:
+        return matched
+    try:
+        resolved = app.resolve()
+    except OSError as err:
+        print(f"Uygulama yolu çözümlenemedi: {app} ({err})", file=sys.stderr)
+        return matched
+    for selector in unresolved:
+        try:
+            if Path(selector).expanduser().resolve() == resolved:
+                matched.add(selector)
+        except OSError as err:
+            print(f"Seçim çözümlenemedi: {selector} ({err})", file=sys.stderr)
+    return matched
 
 
 def _atomic_write(path: Path, payload: str, mode: int) -> None:
@@ -430,11 +463,12 @@ def update_desktop_database() -> None:
 
 
 def main() -> int:
-    parse_args()
+    selectors = parse_args()
     check_environment()
 
     found = 0
     skipped = 0
+    matched_selectors: set[str] = set()
     seen: set[str] = set()
 
     for app in iter_appimages():
@@ -448,6 +482,10 @@ def main() -> int:
             print(f"Atlandı (geçersiz ad: {slug}): {app}", file=sys.stderr)
             skipped += 1
             continue
+        matched = matching_selectors(app, slug, selectors)
+        if selectors and not matched:
+            continue
+        matched_selectors.update(matched)
         if slug in seen:
             print(f"Atlandı (aynı ad: {slug}): {app}", file=sys.stderr)
             skipped += 1
@@ -461,6 +499,8 @@ def main() -> int:
             if remove_wrapper(wrapper):
                 sync_gnome_desktop(slug, wrapper, base, "", desktop_exec_arg(app), app)
                 found += 1
+            else:
+                skipped += 1
             continue
 
         try:
@@ -491,12 +531,24 @@ def main() -> int:
             app,
         )
 
+    unmatched = [
+        selector for selector in selectors if selector not in matched_selectors
+    ]
+    if unmatched:
+        print(
+            "Seçimle eşleşen uygulama bulunamadı: " + " ".join(unmatched),
+            file=sys.stderr,
+        )
+        return 1
+
     update_desktop_database()
     if REMOVE:
         print(
             f"Kaldırılan uygulama: {found} (atlanan: {skipped}). "
             f"Sandbox verisi korundu: {SANDBOX_ROOT}"
         )
+        if selectors and found == 0:
+            return 1
     else:
         print(f"Toplam işlenen uygulama: {found} (atlanan: {skipped})")
     return 0
