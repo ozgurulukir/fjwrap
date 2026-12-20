@@ -10,6 +10,7 @@ HOME = Path.home()
 APPS_DIR = Path(os.environ.get("APPS_DIR", HOME / "Applications"))
 BIN_DIR = Path(os.environ.get("BIN_DIR", HOME / ".local/bin"))
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", HOME / ".config/appimage-sandbox"))
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 # anahtar -> (arayüz etiketi, varsayılan). "on" = özellik açık/izinli.
 FLAGS: dict[str, tuple[str, bool]] = {
@@ -31,11 +32,25 @@ class AppConfig:
     ro_paths: list[str] = field(default_factory=list)
 
 
-def slugify(name: str) -> str:
-    """appimage scriptindeki slugify ile aynı kuralı uygular."""
+def strip_appimage_suffix(name: str) -> str:
     if name.lower().endswith(".appimage"):
-        name = name[: -len(".appimage")]
-    return re.sub(r"^-+|-+$", "", re.sub(r"[^a-z0-9._-]+", "-", name.lower()))
+        return name[: -len(".appimage")]
+    return name
+
+
+def slugify(name: str) -> str:
+    """appimage scriptinin eski bash sürümüyle aynı kuralı uygular.
+
+    Yalnızca ASCII harfler küçültülür; Unicode karakterler bash/sed gibi ayırıcıya
+    dönüşür. Böylece eski sarmalayıcı adları korunur. `.desktop` soneki eski
+    sürümdeki gibi yalnızca küçük harfle yazılmışsa silinir.
+    """
+    if name.endswith(".desktop"):
+        name = name[: -len(".desktop")]
+    name = strip_appimage_suffix(name)
+    return re.sub(
+        r"^-+|-+$", "", re.sub(r"[^a-z0-9._-]+", "-", name.translate(_ASCII_LOWER))
+    )
 
 
 def is_appimage(path: Path) -> bool:
@@ -50,7 +65,7 @@ def is_appimage(path: Path) -> bool:
 
 
 def is_wrapper(path: Path) -> bool:
-    """appimage scriptinin ürettiği sarmalayıcı mı (TARGET_APP= imzası)?"""
+    """appimage scriptinin ürettiği sarmalayıcı mı (ilk 4 KB'da TARGET_APP= imzası)?"""
     if not path.is_file():
         return False
     try:
@@ -79,11 +94,13 @@ def config_path(slug: str) -> Path:
 
 
 def is_valid_path(value: str) -> bool:
+    """Sarmalayıcının kabul ettiği yol kuralları: mutlak, '..' yok, ev dizini değil."""
     return (
         value.startswith("/")
         and "\n" not in value
         and "/../" not in value
         and not value.endswith("/..")
+        and value != str(HOME)
     )
 
 

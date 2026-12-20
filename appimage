@@ -1,75 +1,35 @@
-#!/usr/bin/env bash
-# Her AppImage için firejail sarmalayıcısı üretir ve GNOME .desktop kısayollarını ona yönlendirir.
-# Kullanım: appimage [--no-net | --remove] [-h|--help]
-set -euo pipefail
+#!/usr/bin/env python3
+"""Her AppImage için firejail sarmalayıcısı üretir ve GNOME kısayollarını ona yönlendirir."""
 
-APPS_DIR="${APPS_DIR:-$HOME/Applications}"
-SANDBOX_ROOT="${SANDBOX_ROOT:-$HOME/.sandboxes}"
-BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
-DESKTOP_DIR="${DESKTOP_DIR:-$HOME/.local/share/applications}"
-ICON_ROOT="${ICON_ROOT:-$HOME/.local/share/icons/hicolor}"
-CONFIG_DIR="${CONFIG_DIR:-$HOME/.config/appimage-sandbox}"
-NO_NET=0
-REMOVE=0
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-usage() {
-    cat <<USAGE
-Kullanım: ${0##*/} [--no-net | --remove]
+from sandbox_config import (
+    APPS_DIR,
+    BIN_DIR,
+    CONFIG_DIR,
+    HOME,
+    is_appimage,
+    is_wrapper,
+    slugify,
+    strip_appimage_suffix,
+)
 
-  --no-net   Üretilen sarmalayıcılar varsayılan olarak ağ erişimini kapatır
-  --remove   Sarmalayıcıları siler, kısayolları doğrudan AppImage'e geri çevirir
-             (sandbox verisi ~/.sandboxes altında korunur)
-  -h, --help Bu yardımı gösterir
+SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", HOME / ".sandboxes"))
+DESKTOP_DIR = Path(os.environ.get("DESKTOP_DIR", HOME / ".local/share/applications"))
+ICON_ROOT = Path(os.environ.get("ICON_ROOT", HOME / ".local/share/icons/hicolor"))
 
-Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
-Uygulama başına firejail ayarları: $CONFIG_DIR/<slug>.conf (appimage-gui ile düzenlenir)
-USAGE
-}
+NO_NET = 0
+REMOVE = 0
 
-case "${1:-}" in
-    "") ;;
-    --no-net) NO_NET=1 ;;
-    --remove) REMOVE=1 ;;
-    -h | --help) usage; exit 0 ;;
-    *) echo "Bilinmeyen seçenek: $1" >&2; usage >&2; exit 2 ;;
-esac
-
-if [ "$REMOVE" -eq 0 ] && ! command -v firejail >/dev/null 2>&1; then
-    echo "firejail bulunamadı. Kurmak için: sudo apt install firejail" >&2
-    exit 1
-fi
-
-if [ ! -d "$APPS_DIR" ]; then
-    echo "Uygulama klasörü yok: $APPS_DIR" >&2
-    exit 1
-fi
-
-if [ "$REMOVE" -eq 0 ]; then
-    mkdir -p "$SANDBOX_ROOT" "$BIN_DIR" "$DESKTOP_DIR"
-fi
-
-slugify() {
-    local s="${1%.desktop}"
-    s="${s%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}"
-    printf '%s' "$s" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//'
-}
-
-# AppImage dosyalarının 8. baytında "AI" imzası bulunur (tip 1 ve tip 2).
-is_appimage_target() {
-    local magic
-    [ -f "$1" ] || return 1
-    magic="$(LC_ALL=C dd if="$1" bs=1 skip=8 count=2 2>/dev/null || true)"
-    [ "$magic" = "AI" ]
-}
-
-write_wrapper() {
-    local wrapper="$1" app="$2" sbox="$3" conf="$4" tmp
-    tmp="$(mktemp "$wrapper.XXXXXX")"
-    {
-        printf '#!/usr/bin/env bash\nset -euo pipefail\n\n'
-        printf 'TARGET_APP=%q\nSANDBOX_DIR=%q\nCONF=%q\nDEFAULT_NO_NET=%q\n\n' "$app" "$sbox" "$conf" "$NO_NET"
-        cat <<'BODY'
-# Ayarlar her başlatmada $CONF dosyasından okunur (satır: anahtar=değer).
+# Sarmalayıcının çalışma anı gövdesi. Başlık (TARGET_APP= vb.) ayrıca yazılır.
+WRAPPER_BODY = r"""# Ayarlar her başlatmada $CONF dosyasından okunur (satır: anahtar=değer).
 # Anahtarlar: net, sound, gpu, devices, caps_drop, seccomp (on|off); path=, ropath= (mutlak yol).
 net=on sound=on gpu=on devices=on caps_drop=off seccomp=off
 [ "$DEFAULT_NO_NET" -eq 1 ] && net=off
@@ -130,192 +90,421 @@ fi
 for p in "${ro_paths[@]}"; do FJ+=(--read-only="$p"); done
 
 exec firejail "${FJ[@]}" "$TARGET_APP" "$@"
-BODY
-    } >"$tmp"
-    chmod +x "$tmp"
-    mv -f "$tmp" "$wrapper"
-}
+"""
 
-# Bu script'in ürettiği sarmalayıcılar TARGET_APP= imzası taşır.
-is_own_wrapper() {
-    grep -q '^TARGET_APP=' "$1" 2>/dev/null
-}
 
-# Yalnızca bu script'in ürettiği sarmalayıcıyı siler (TARGET_APP= imzası aranır).
-remove_wrapper() {
-    local wrapper="$1"
-    [ -e "$wrapper" ] || return 0
-    if ! is_own_wrapper "$wrapper"; then
-        echo "Atlandı (bu scriptin ürettiği bir sarmalayıcı değil): $wrapper" >&2
-        return 1
-    fi
-    rm -f "$wrapper"
-    echo "Sarmalayıcı silindi: $wrapper"
-}
+def usage(stream=sys.stdout) -> None:
+    prog = Path(sys.argv[0]).name
+    print(
+        f"""Kullanım: {prog} [--no-net | --remove]
 
-# AppImage (tip 2) içindeki squashfs'ten ikonu ÇALIŞTIRMADAN çıkarır; başarılıysa
-# ikon adını (slug) yazdırır. unsquashfs/readelf yoksa ya da ikon bulunamazsa sessizce boş döner.
-extract_icon() {
-    local app="$1" slug="$2" shoff shentsize shnum offset tmp cand dest
-    command -v unsquashfs >/dev/null 2>&1 || return 0
-    command -v readelf >/dev/null 2>&1 || return 0
+  --no-net   Üretilen sarmalayıcılar varsayılan olarak ağ erişimini kapatır
+  --remove   Sarmalayıcıları siler, kısayolları doğrudan AppImage'e geri çevirir
+             (sandbox verisi ~/.sandboxes altında korunur)
+  -h, --help Bu yardımı gösterir
 
-    if [ -f "$ICON_ROOT/256x256/apps/$slug.png" ] || [ -f "$ICON_ROOT/scalable/apps/$slug.svg" ]; then
-        printf '%s' "$slug"
-        return 0
-    fi
+Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
+Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (appimage-gui ile düzenlenir)""",
+        file=stream,
+    )
 
-    shoff="$(readelf -h "$app" 2>/dev/null | awk '/Start of section headers/{print $5}')"
-    shentsize="$(readelf -h "$app" 2>/dev/null | awk '/Size of section headers/{print $5}')"
-    shnum="$(readelf -h "$app" 2>/dev/null | awk '/Number of section headers/{print $5}')"
-    [[ "$shoff$shentsize$shnum" =~ ^[0-9]+$ ]] || return 0
-    offset=$((shoff + shentsize * shnum))
 
-    tmp="$(mktemp -d)"
-    unsquashfs -o "$offset" -n -f -d "$tmp/sq" "$app" '.DirIcon' '*.png' '*.svg' \
-        'usr/share/icons/hicolor/*/apps/*' >/dev/null 2>&1 || true
+def parse_args() -> None:
+    global NO_NET, REMOVE
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--no-net":
+        NO_NET = 1
+    elif arg == "--remove":
+        REMOVE = 1
+    elif arg in ("-h", "--help"):
+        usage()
+        sys.exit(0)
+    elif arg:
+        print(f"Bilinmeyen seçenek: {arg}", file=sys.stderr)
+        usage(sys.stderr)
+        sys.exit(2)
 
-    # Öncelik: .DirIcon, kökteki görseller, sonra hicolor altındaki en büyük dosyalar.
-    local -a candidates=("$tmp/sq/.DirIcon" "$tmp"/sq/*.png "$tmp"/sq/*.svg)
-    while IFS= read -r cand; do
-        candidates+=("$cand")
-    done < <(ls -S "$tmp"/sq/usr/share/icons/hicolor/*/apps/* 2>/dev/null || true)
 
-    for cand in "${candidates[@]}"; do
-        cand="$(readlink -f "$cand" 2>/dev/null || true)"
-        # Sembolik bağ AppImage dışına kaçamaz; 5 MB üstü dosyalar alınmaz.
-        [[ "$cand" == "$tmp"/sq/* ]] && [ -f "$cand" ] || continue
-        [ "$(stat -c %s "$cand")" -le 5242880 ] || continue
-        if [ "$(head -c 4 "$cand" | od -An -tx1 | tr -d ' ')" = "89504e47" ]; then
-            dest="$ICON_ROOT/256x256/apps/$slug.png"
-        elif head -c 512 "$cand" | grep -q '<svg\|<?xml'; then
-            dest="$ICON_ROOT/scalable/apps/$slug.svg"
-        else
+def check_environment() -> None:
+    if not REMOVE and shutil.which("firejail") is None:
+        print(
+            "firejail bulunamadı. Kurmak için: sudo apt install firejail",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not APPS_DIR.is_dir():
+        print(f"Uygulama klasörü yok: {APPS_DIR}", file=sys.stderr)
+        sys.exit(1)
+    if not REMOVE:
+        for directory in (SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+def iter_appimages() -> list[Path]:
+    """APPS_DIR altında en fazla 2 seviye derinlikteki dosyaları sıralı döndürür."""
+    found: list[Path] = []
+
+    def walk(directory: Path, depth: int) -> None:
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as err:
+            print(f"Klasör okunamadı: {directory} ({err})", file=sys.stderr)
+            return
+        for entry in entries:
+            path = Path(entry.path)
+            try:
+                if entry.is_file(follow_symlinks=True):
+                    found.append(path)
+                elif depth + 1 < 2 and entry.is_dir(follow_symlinks=True):
+                    walk(path, depth + 1)
+            except OSError as err:
+                print(f"Atlandı (erişilemedi): {path} ({err})", file=sys.stderr)
+
+    walk(APPS_DIR, 0)
+    # Eski `sort -z` yerine deterministik bayt sırası: aynı slug'lı dosyalarda
+    # seçim yerel ayardan bağımsız olsun.
+    found.sort(key=lambda path: os.fsencode(str(path)))
+    return found
+
+
+def _atomic_write(path: Path, payload: str, mode: int) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(payload)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def write_wrapper(wrapper: Path, app: Path, sbox: Path, conf: Path) -> None:
+    content = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n\n"
+        f"TARGET_APP={shlex.quote(str(app))}\n"
+        f"SANDBOX_DIR={shlex.quote(str(sbox))}\n"
+        f"CONF={shlex.quote(str(conf))}\n"
+        f"DEFAULT_NO_NET={NO_NET}\n\n"
+        f"{WRAPPER_BODY}"
+    )
+    _atomic_write(wrapper, content, 0o755)
+
+
+def remove_wrapper(wrapper: Path) -> bool:
+    if not wrapper.exists():
+        return True
+    if not is_wrapper(wrapper):
+        print(
+            f"Atlandı (bu scriptin ürettiği bir sarmalayıcı değil): {wrapper}",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        wrapper.unlink()
+    except FileNotFoundError:
+        return True
+    print(f"Sarmalayıcı silindi: {wrapper}")
+    return True
+
+
+def _squashfs_offset(app: Path) -> int | None:
+    try:
+        header = subprocess.run(
+            ["readelf", "-h", str(app)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        ).stdout
+    except OSError:
+        return None
+
+    def number(label: str) -> int | None:
+        match = re.search(rf"{re.escape(label)}:\s*(\d+)", header)
+        return int(match.group(1)) if match else None
+
+    shoff = number("Start of section headers")
+    shentsize = number("Size of section headers")
+    shnum = number("Number of section headers")
+    if shoff is None or shentsize is None or shnum is None:
+        return None
+    return shoff + shentsize * shnum
+
+
+def extract_icon(app: Path, slug: str) -> str:
+    """AppImage'i çalıştırmadan ikon çıkarır; başarılıysa ikon adını döndürür."""
+    if shutil.which("unsquashfs") is None or shutil.which("readelf") is None:
+        return ""
+    png = ICON_ROOT / "256x256/apps" / f"{slug}.png"
+    svg = ICON_ROOT / "scalable/apps" / f"{slug}.svg"
+    if png.is_file() or svg.is_file():
+        return slug
+
+    offset = _squashfs_offset(app)
+    if offset is None:
+        return ""
+
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        sq = tmp / "sq"
+        try:
+            subprocess.run(
+                [
+                    "unsquashfs",
+                    "-o",
+                    str(offset),
+                    "-n",
+                    "-f",
+                    "-d",
+                    str(sq),
+                    str(app),
+                    ".DirIcon",
+                    "*.png",
+                    "*.svg",
+                    "usr/share/icons/hicolor/*/apps/*",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError as err:
+            print(f"İkon çıkarılamadı: {app} ({err})", file=sys.stderr)
+            return ""
+
+        candidates = [sq / ".DirIcon"]
+        candidates += sorted(sq.glob("*.png"))
+        candidates += sorted(sq.glob("*.svg"))
+        hicolor = []
+        for path in sq.glob("usr/share/icons/hicolor/*/apps/*"):
+            try:
+                hicolor.append((path.stat().st_size, path))
+            except OSError:
+                continue
+        hicolor.sort(key=lambda item: item[0], reverse=True)
+        candidates += [path for _size, path in hicolor]
+
+        sq_resolved = sq.resolve()
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve(strict=True)
+                size = resolved.stat().st_size
+            except OSError:
+                continue
+            try:
+                resolved.relative_to(sq_resolved)
+            except ValueError:
+                continue
+            if not resolved.is_file() or size > 5_242_880:
+                continue
+            try:
+                with resolved.open("rb") as handle:
+                    head = handle.read(512)
+            except OSError:
+                continue
+            if head[:4] == b"\x89PNG":
+                dest = ICON_ROOT / "256x256/apps" / f"{slug}.png"
+            elif b"<svg" in head or b"<?xml" in head:
+                dest = ICON_ROOT / "scalable/apps" / f"{slug}.svg"
+            else:
+                continue
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(resolved, dest)
+            except OSError:
+                print(f"İkon kopyalanamadı: {dest}", file=sys.stderr)
+            else:
+                return slug
+            break
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return ""
+
+
+def _desktop_text(value: str) -> str:
+    """.desktop değerine satır enjeksiyonu yapamayacak biçimde temizler."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+    return cleaned.replace("\\", "\\\\")
+
+
+def desktop_exec_arg(path: Path) -> str:
+    """Exec satırı için yolu çift tırnaklar ve alan kodu kaçışlarını uygular."""
+    value = _desktop_text(str(path)).replace('"', '\\"').replace("%", "%%")
+    return f'"{value}"'
+
+
+def create_desktop_entry(slug: str, wrapper: Path, app_name: str, app: Path) -> None:
+    desktop_file = DESKTOP_DIR / f"{slug}.desktop"
+    if desktop_file.exists():
+        return
+    icon = extract_icon(app, slug)
+    icon_line = f"Icon={icon}" if icon else ""
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={_desktop_text(app_name)}\n"
+        f"Exec={desktop_exec_arg(wrapper)} %U\n"
+        "Terminal=false\n"
+        "Categories=Utility;\n"
+        f"{icon_line}\n"
+    )
+    _atomic_write(desktop_file, content, 0o644)
+    print(f"GNOME kısayolu oluşturuldu: {desktop_file}")
+
+
+def exec_references_slug(line: str, slug: str) -> bool:
+    """Exec satırında slug tam bir yol bileşeni olarak geçiyor mu?"""
+    return (
+        line.endswith(f"/{slug}") or line.endswith(f"/{slug} ") or f'/{slug}"' in line
+    )
+
+
+def _replace_exec(desktop_file: Path, lines: list[str], new_exec: str) -> None:
+    output, replaced = [], False
+    for line in lines:
+        if not replaced and line.startswith("Exec="):
+            output.append(new_exec)
+            replaced = True
+        else:
+            output.append(line)
+    if not replaced:
+        output.append(new_exec)
+
+    payload = "\n".join(output)
+    if not payload.endswith("\n"):
+        payload += "\n"
+
+    _atomic_write(desktop_file, payload, desktop_file.stat().st_mode & 0o7777)
+
+
+def sync_gnome_desktop(
+    slug: str,
+    wrapper: Path,
+    target_base: str,
+    app_name: str,
+    exec_cmd: str,
+    app: Path,
+) -> None:
+    matched = False
+    for desktop_file in sorted(DESKTOP_DIR.glob("*.desktop")):
+        if not desktop_file.is_file():
             continue
-        fi
-        if mkdir -p "$(dirname "$dest")" && cp -f "$cand" "$dest"; then
-            printf '%s' "$slug"
-        else
-            echo "İkon kopyalanamadı: $dest" >&2
-        fi
-        break
-    done
-    rm -rf "$tmp"
-}
-
-create_desktop_entry() {
-    local slug="$1" wrapper="$2" app_name="$3" app="$4" df icon icon_line=""
-    df="$DESKTOP_DIR/$slug.desktop"
-    [ -e "$df" ] && return 0
-    icon="$(extract_icon "$app" "$slug")"
-    [ -z "$icon" ] || icon_line="Icon=$icon"
-    cat >"$df" <<ENTRY
-[Desktop Entry]
-Type=Application
-Name=$app_name
-Exec="$wrapper" %U
-Terminal=false
-Categories=Utility;
-${icon_line}
-ENTRY
-    echo "GNOME kısayolu oluşturuldu: $df"
-}
-
-# Exec satırında slug tam bir yol bileşeni olarak geçiyor mu?
-# (…/slug, …/slug" ya da …/slug argümanla; /apps gibi önekler eşleşmez)
-exec_targets_slug() {
-    local line="$1" slug="$2"
-    [[ "$line" == *"/$slug" || "$line" == *"/$slug " || "$line" == *"/$slug\""* ]]
-}
-
-# Eşleşen TÜM .desktop dosyalarını günceller (örn. ana + -handler kayıtları).
-# Hiç eşleşme yoksa yeni bir kısayol oluşturur.
-# exec_cmd: Exec satırına yazılacak komut (sarmalayıcı ya da kaldırmada AppImage yolu).
-sync_gnome_desktop() {
-    local slug="$1" wrapper="$2" target_base="$3" app_name="$4" exec_cmd="$5" app="$6"
-    local df exec_line name_val field_codes new_exec tmp matched=0
-
-    for df in "$DESKTOP_DIR"/*.desktop; do
-        [ -f "$df" ] || continue
-        exec_line="$(grep -m1 '^Exec=' "$df" 2>/dev/null || true)"
-        name_val="$(grep -m1 '^Name=' "$df" 2>/dev/null | sed 's/^Name=//' || true)"
-
-        if [ "$(basename "$df" .desktop)" = "$slug" ] ||
-            [ "$(slugify "$name_val")" = "$slug" ] ||
-            [[ "$exec_line" == *"$target_base"* ]] ||
-            exec_targets_slug "$exec_line" "$slug"; then
-            matched=1
-
-            field_codes="$(printf '%s\n' "$exec_line" | grep -oE '%[fFuUdDnNickvm]' | tr '\n' ' ' | sed 's/ *$//' || true)"
-            new_exec="Exec=$exec_cmd${field_codes:+ $field_codes}"
-
-            if [ "$exec_line" != "$new_exec" ]; then
-                tmp="$(mktemp "$df.XXXXXX")"
-                awk -v r="$new_exec" 'BEGIN{d=0} /^Exec=/ && !d{print r; d=1; next} {print} END{if(!d) print r}' "$df" >"$tmp"
-                chmod --reference="$df" "$tmp"
-                mv -f "$tmp" "$df"
-                echo "GNOME kısayolu güncellendi: $df"
-            fi
-        fi
-    done
-
-    [ "$matched" -eq 1 ] || [ "$REMOVE" -eq 1 ] || create_desktop_entry "$slug" "$wrapper" "$app_name" "$app"
-}
-
-found=0
-skipped=0
-declare -A seen=()
-
-while IFS= read -r -d '' app; do
-    is_appimage_target "$app" || continue
-
-    base="$(basename "$app")"
-    slug="$(slugify "$base")"
-    [ -n "$slug" ] || continue
-    case "$slug" in
-        . | ..)
-            echo "Atlandı (geçersiz ad: $slug): $app" >&2
-            skipped=$((skipped + 1))
+        try:
+            text = desktop_file.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError as err:
+            print(f"Kısayol okunamadı: {desktop_file} ({err})", file=sys.stderr)
             continue
-            ;;
-    esac
+        lines = text.split("\n")
+        exec_line = next((line for line in lines if line.startswith("Exec=")), "")
+        name_line = next((line for line in lines if line.startswith("Name=")), "")
+        name_val = name_line[len("Name=") :]
 
-    if [ -n "${seen[$slug]:-}" ]; then
-        echo "Atlandı (aynı ad: $slug): $app" >&2
-        skipped=$((skipped + 1))
-        continue
-    fi
-    seen[$slug]="$app"
+        if (
+            desktop_file.stem == slug
+            or slugify(name_val) == slug
+            or target_base in exec_line
+            or exec_references_slug(exec_line, slug)
+        ):
+            matched = True
+            field_codes = " ".join(re.findall(r"%[fFuUdDnNickvm]", exec_line))
+            new_exec = f"Exec={exec_cmd}"
+            if field_codes:
+                new_exec += f" {field_codes}"
+            if exec_line != new_exec:
+                _replace_exec(desktop_file, lines, new_exec)
+                print(f"GNOME kısayolu güncellendi: {desktop_file}")
 
-    wrapper="$BIN_DIR/$slug"
-    sbox="$SANDBOX_ROOT/$slug"
+    if not matched and not REMOVE:
+        create_desktop_entry(slug, wrapper, app_name, app)
 
-    if [ "$REMOVE" -eq 1 ]; then
-        # Sarmalayıcı silinemediyse (yabancı dosya) kısayola dokunma.
-        if remove_wrapper "$wrapper"; then
-            sync_gnome_desktop "$slug" "$wrapper" "$base" "" "\"$app\"" "$app"
-            found=$((found + 1))
-        fi
-        continue
-    fi
 
-    chmod +x "$app" 2>/dev/null || true
-    if [ -e "$wrapper" ] && ! is_own_wrapper "$wrapper"; then
-        echo "Atlandı (mevcut dosya bu scriptin sarmalayıcısı değil): $wrapper" >&2
-        skipped=$((skipped + 1))
-        continue
-    fi
-    mkdir -p "$sbox"
-    write_wrapper "$wrapper" "$app" "$sbox" "$CONFIG_DIR/$slug.conf"
+def update_desktop_database() -> None:
+    if shutil.which("update-desktop-database"):
+        subprocess.run(
+            ["update-desktop-database", str(DESKTOP_DIR)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
-    echo "Sarmalayıcı hazır: $wrapper -> $app"
-    found=$((found + 1))
-    sync_gnome_desktop "$slug" "$wrapper" "$base" "${base%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}" "\"$wrapper\"" "$app"
-done < <(find -L "$APPS_DIR" -maxdepth 2 -type f -print0 | sort -z)
 
-update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-if [ "$REMOVE" -eq 1 ]; then
-    echo "Kaldırılan uygulama: $found (atlanan: $skipped). Sandbox verisi korundu: $SANDBOX_ROOT"
-else
-    echo "Toplam işlenen uygulama: $found (atlanan: $skipped)"
-fi
+def main() -> int:
+    parse_args()
+    check_environment()
+
+    found = 0
+    skipped = 0
+    seen: set[str] = set()
+
+    for app in iter_appimages():
+        if not is_appimage(app):
+            continue
+        base = app.name
+        slug = slugify(base)
+        if not slug:
+            continue
+        if slug in (".", ".."):
+            print(f"Atlandı (geçersiz ad: {slug}): {app}", file=sys.stderr)
+            skipped += 1
+            continue
+        if slug in seen:
+            print(f"Atlandı (aynı ad: {slug}): {app}", file=sys.stderr)
+            skipped += 1
+            continue
+        seen.add(slug)
+
+        wrapper = BIN_DIR / slug
+        sbox = SANDBOX_ROOT / slug
+
+        if REMOVE:
+            if remove_wrapper(wrapper):
+                sync_gnome_desktop(slug, wrapper, base, "", desktop_exec_arg(app), app)
+                found += 1
+            continue
+
+        try:
+            app.chmod(app.stat().st_mode | 0o111)
+        except OSError as err:
+            print(
+                f"Uyarı: çalıştırma izni verilemedi: {app} ({err})",
+                file=sys.stderr,
+            )
+        if wrapper.exists() and not is_wrapper(wrapper):
+            print(
+                f"Atlandı (mevcut dosya bu scriptin sarmalayıcısı değil): {wrapper}",
+                file=sys.stderr,
+            )
+            skipped += 1
+            continue
+        sbox.mkdir(parents=True, exist_ok=True)
+        write_wrapper(wrapper, app, sbox, CONFIG_DIR / f"{slug}.conf")
+
+        print(f"Sarmalayıcı hazır: {wrapper} -> {app}")
+        found += 1
+        sync_gnome_desktop(
+            slug,
+            wrapper,
+            base,
+            strip_appimage_suffix(base),
+            desktop_exec_arg(wrapper),
+            app,
+        )
+
+    update_desktop_database()
+    if REMOVE:
+        print(
+            f"Kaldırılan uygulama: {found} (atlanan: {skipped}). "
+            f"Sandbox verisi korundu: {SANDBOX_ROOT}"
+        )
+    else:
+        print(f"Toplam işlenen uygulama: {found} (atlanan: {skipped})")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as err:
+        print(f"Hata: {err}", file=sys.stderr)
+        sys.exit(1)

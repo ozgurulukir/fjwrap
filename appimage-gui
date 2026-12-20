@@ -2,6 +2,7 @@
 """AppImage sarmalayıcı yöneticisi: ./appimage scriptini çalıştıran GTK4 arayüzü."""
 
 import subprocess
+import sys
 import threading
 import unicodedata
 from pathlib import Path
@@ -488,7 +489,7 @@ class Window(Gtk.ApplicationWindow):
         def worker():
             try:
                 proc = subprocess.Popen(
-                    ["bash", str(SCRIPT), *args],
+                    [sys.executable, str(SCRIPT), *args],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
