@@ -5,6 +5,7 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from sandbox_config import FLAGS, AppConfig, is_valid_path, load_config, save_config  # noqa: E402
@@ -55,7 +56,7 @@ class SettingsDialog(Gtk.Window):
         cfg = load_config(slug)
 
         self._build_headerbar(app_name)
-        self._install_escape_shortcut()
+        self._install_keyboard_shortcuts()
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         root.set_margin_top(14)
@@ -84,12 +85,15 @@ class SettingsDialog(Gtk.Window):
         header.set_title_widget(title_box)
         self.set_titlebar(header)
 
-    def _install_escape_shortcut(self) -> None:
+    def _install_keyboard_shortcuts(self) -> None:
         key_ctrl = Gtk.EventControllerKey()
 
-        def on_key_pressed(_ctrl, keyval, _keycode, _state):
+        def on_key_pressed(_ctrl, keyval, _keycode, state):
             if keyval == Gdk.KEY_Escape:
                 self.close()
+                return True
+            if keyval == Gdk.KEY_s and state & Gdk.ModifierType.CONTROL_MASK:
+                self.on_save(None)
                 return True
             return False
 
@@ -97,7 +101,7 @@ class SettingsDialog(Gtk.Window):
         self.add_controller(key_ctrl)
 
     def _build_flags_section(self, root: Gtk.Box, cfg: AppConfig) -> None:
-        heading = Gtk.Label(label="İzinler ve Güvenlik", xalign=0)
+        heading = Gtk.Label(label="İzinler ve güvenlik", xalign=0)
         heading.add_css_class("section-title")
         root.append(heading)
 
@@ -125,11 +129,11 @@ class SettingsDialog(Gtk.Window):
         root.append(flags_list)
 
     def _build_paths_section(self, root: Gtk.Box, cfg: AppConfig) -> None:
-        header = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         title_box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True
         )
-        heading = Gtk.Label(label="Ek Yollar", xalign=0)
+        heading = Gtk.Label(label="Ek yollar", xalign=0)
         heading.add_css_class("section-title")
         hint = Gtk.Label(
             label="Sandbox klasörüne ilaveten erişime açılır",
@@ -141,13 +145,16 @@ class SettingsDialog(Gtk.Window):
         title_box.append(hint)
         header.append(title_box)
 
+        path_actions = Gtk.Box(spacing=8)
         for label, pick_folder, tooltip in (
             ("Klasör ekle…", True, "Erişime açılacak klasör seç"),
             ("Dosya ekle…", False, "Erişime açılacak dosya seç"),
         ):
-            btn = Gtk.Button(label=label, tooltip_text=tooltip, valign=Gtk.Align.CENTER)
+            btn = Gtk.Button(label=label, tooltip_text=tooltip)
+            btn.set_hexpand(True)
             btn.connect("clicked", self.on_add, pick_folder)
-            header.append(btn)
+            path_actions.append(btn)
+        header.append(path_actions)
         root.append(header)
 
         self.paths = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -182,7 +189,7 @@ class SettingsDialog(Gtk.Window):
         actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         cancel = Gtk.Button(label="İptal")
         cancel.connect("clicked", lambda _b: self.close())
-        save = Gtk.Button(label="Kaydet")
+        save = Gtk.Button(label="Kaydet", tooltip_text="Değişiklikleri kaydet (Ctrl+S)")
         save.add_css_class("suggested-action")
         save.connect("clicked", self.on_save)
         actions.append(cancel)

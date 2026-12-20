@@ -10,24 +10,24 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from sandbox_config import APPS_DIR, list_apps  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent / "appimage"
+INSTALL_BUTTON_LABEL = "Kur / güncelle"
+REMOVE_BUTTON_LABEL = "Sarmalayıcıları kaldır"
 
 APP_CSS = """
 .section-title {
     font-weight: 700;
-    font-size: 0.95em;
+    font-size: 1em;
 }
 .subtitle {
     font-size: 0.85em;
     opacity: 0.72;
-}
-.status-ok {
-    color: @success_color;
 }
 .status-off {
     opacity: 0.6;
@@ -36,18 +36,21 @@ APP_CSS = """
     font-weight: 600;
 }
 .list-card {
-    border-radius: 10px;
+    border-radius: 12px;
     background-color: @theme_base_color;
     border: 1px solid alpha(@borders, 0.85);
 }
 .list-card row {
     padding: 8px 12px;
 }
+.list-card row:hover {
+    background-color: alpha(@theme_fg_color, 0.04);
+}
 .list-card row:not(:last-child) {
     border-bottom: 1px solid alpha(@borders, 0.45);
 }
 .log-card {
-    border-radius: 10px;
+    border-radius: 12px;
     background-color: @theme_base_color;
     border: 1px solid alpha(@borders, 0.85);
 }
@@ -199,8 +202,13 @@ class Window(Gtk.ApplicationWindow):
         heading = Gtk.Label(label="Uygulamalar", xalign=0, hexpand=True)
         heading.add_css_class("section-title")
         header.append(heading)
-        hint = Gtk.Label(label=str(APPS_DIR))
+        hint = Gtk.Label(
+            label=str(APPS_DIR),
+            ellipsize=Pango.EllipsizeMode.MIDDLE,
+            tooltip_text=str(APPS_DIR),
+        )
         hint.add_css_class("subtitle")
+        hint.set_max_width_chars(32)
         header.append(hint)
         root.append(header)
 
@@ -259,7 +267,7 @@ class Window(Gtk.ApplicationWindow):
         root.append(self.no_net)
 
         buttons = Gtk.Box(spacing=8)
-        self.install_btn = Gtk.Button(label="Kur / Güncelle")
+        self.install_btn = Gtk.Button(label=INSTALL_BUTTON_LABEL)
         self.install_btn.add_css_class("suggested-action")
         self.install_btn.connect("clicked", self.on_install)
         buttons.append(self.install_btn)
@@ -267,7 +275,7 @@ class Window(Gtk.ApplicationWindow):
         spacer = Gtk.Box(hexpand=True)
         buttons.append(spacer)
 
-        self.remove_btn = Gtk.Button(label="Sarmalayıcıları Kaldır")
+        self.remove_btn = Gtk.Button(label=REMOVE_BUTTON_LABEL)
         self.remove_btn.add_css_class("destructive-action")
         self.remove_btn.connect("clicked", self.on_remove)
         buttons.append(self.remove_btn)
@@ -285,7 +293,7 @@ class Window(Gtk.ApplicationWindow):
 
     def _build_log_section(self, root: Gtk.Box) -> None:
         header = Gtk.Box(spacing=8)
-        log_lbl = Gtk.Label(label="İşlem Günlüğü", xalign=0, hexpand=True)
+        log_lbl = Gtk.Label(label="İşlem günlüğü", xalign=0, hexpand=True)
         log_lbl.add_css_class("section-title")
         header.append(log_lbl)
         self.clear_log_btn = Gtk.Button(
@@ -332,17 +340,6 @@ class Window(Gtk.ApplicationWindow):
         self._row_checks[slug] = check
         row.append(check)
 
-        icon_name = "security-high-symbolic" if wrapped else "security-low-symbolic"
-        status_icon = Gtk.Image.new_from_icon_name(icon_name)
-        status_icon.set_pixel_size(16)
-        status_icon.add_css_class("status-ok" if wrapped else "status-off")
-        status_text = "Sarmalanmış" if wrapped else "Sarmalanmamış"
-        status_icon.set_tooltip_text(
-            "Sarmalayıcı kurulu" if wrapped else "Sarmalayıcı kurulu değil"
-        )
-        status_icon.update_property([Gtk.AccessibleProperty.LABEL], [status_text])
-        row.append(status_icon)
-
         text_box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True
         )
@@ -366,6 +363,7 @@ class Window(Gtk.ApplicationWindow):
         row.append(badge)
 
         settings = Gtk.Button(label="Ayarlar…", valign=Gtk.Align.CENTER)
+        settings.add_css_class("flat")
         settings.set_tooltip_text(f"{name} için sandbox ayarları")
         settings.update_property([Gtk.AccessibleProperty.LABEL], [f"{name} ayarları"])
         settings.connect("clicked", self.on_settings, name, slug)
@@ -481,7 +479,7 @@ class Window(Gtk.ApplicationWindow):
         selected_wrapped = len(self._selected_wrapped_slugs())
 
         self.install_btn.set_label(
-            "Kur / Güncelle" + (f" ({selected})" if selected else "")
+            INSTALL_BUTTON_LABEL + (f" ({selected})" if selected else "")
         )
         self.install_btn.set_sensitive(idle and selected > 0)
         self.install_btn.set_tooltip_text(
@@ -494,8 +492,7 @@ class Window(Gtk.ApplicationWindow):
         )
 
         self.remove_btn.set_label(
-            "Sarmalayıcıları Kaldır"
-            + (f" ({selected_wrapped})" if selected_wrapped else "")
+            REMOVE_BUTTON_LABEL + (f" ({selected_wrapped})" if selected_wrapped else "")
         )
         self.remove_btn.set_sensitive(idle and selected_wrapped > 0)
         self.remove_btn.set_tooltip_text(
