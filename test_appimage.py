@@ -228,7 +228,7 @@ class AppImageCliTest(unittest.TestCase):
         conf = self.base / "conf/alpha.conf"
 
         self.env["LC_ALL"] = "C"
-        for separator in ("\r", "\v", "\u2028", "\u0080", "\u0085"):
+        for separator in ("\x00", "\r", "\v", "\u2028", "\u0080", "\u0085"):
             conf.write_bytes(
                 ("net=on\n" + f"path={shared}{separator}net=off\n").encode()
             )
@@ -236,6 +236,17 @@ class AppImageCliTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("Geçersiz yol atlandı", run.stderr)
             self.assertNotIn("--net=none", argv)
+
+    def test_nul_in_flag_is_not_accepted(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        self.assertEqual(self.run_cli().returncode, 0)
+        conf = self.base / "conf/alpha.conf"
+        conf.write_bytes(b"net=off\x00\n")
+
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("--net=none", argv)
 
     def test_crlf_config_is_supported(self):
         self.make_app("Alpha.AppImage")
@@ -347,6 +358,16 @@ class AppImageCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("birlikte kullanılamaz", proc.stderr)
 
+    def test_selected_foreign_wrapper_install_fails(self):
+        self.make_app("Foreign.AppImage")
+        foreign = self.base / "bin/foreign"
+        foreign.write_text("#!/bin/sh\nexit 0\n")
+
+        proc = self.run_cli("foreign")
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue(foreign.is_file())
+        self.assertIn("atlanan: 1", proc.stdout)
+
     def test_selected_foreign_wrapper_remove_fails(self):
         self.make_app("Foreign.AppImage")
         foreign = self.base / "bin/foreign"
@@ -414,7 +435,7 @@ class AppImageCliTest(unittest.TestCase):
         exec_line = next(
             line for line in desktop.splitlines() if line.startswith("Exec=")
         )
-        self.assertIn('\\"quoted\\"', exec_line)
+        self.assertIn('\\\\"quoted\\\\"', exec_line)
         self.assertIn("%%dir", exec_line)
         self.assertIn("%%U", exec_line)
 
@@ -431,6 +452,134 @@ class AppImageCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         desktop = (self.base / "desktop/weird.desktop").read_text()
         self.assertIn(f'Exec="{app}" %U', desktop)
+
+    def test_desktop_exec_escapes_gnome_special_characters(self):
+        bin_dir = self.base / 'bin \\slash $dollar `backtick` "quoted"'
+        self.env["BIN_DIR"] = str(bin_dir)
+        self.make_app("Weird.AppImage")
+        self.seed_icon("weird")
+
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        desktop = self.base / "desktop/weird.desktop"
+        exec_line = next(
+            line
+            for line in desktop.read_text().splitlines()
+            if line.startswith("Exec=")
+        )
+        bs = chr(92)
+        self.assertIn(bs * 2 + '"quoted' + bs * 2 + '"', exec_line)
+        self.assertIn(bs * 4 + "slash", exec_line)
+        self.assertIn(bs * 2 + "$dollar", exec_line)
+        self.assertIn(bs * 2 + "`backtick", exec_line)
+
+        first_exec = exec_line
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        exec_line = next(
+            line
+            for line in desktop.read_text().splitlines()
+            if line.startswith("Exec=")
+        )
+        self.assertEqual(exec_line, first_exec)
+
+    def test_import_copies_appimage_without_creating_wrapper(self):
+        source = self.base / "incoming/External.AppImage"
+        source.parent.mkdir()
+        payload = b"\x7fELF\x02\x01\x01\x00AI" + b"\x00" * 64
+        source.write_bytes(payload)
+
+        proc = self.run_cli("--import", str(source))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        destination = self.base / "apps/External.AppImage"
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertTrue(source.is_file())
+        self.assertFalse((self.base / "bin/external").exists())
+        self.assertFalse((self.base / "desktop/external.desktop").exists())
+
+    def test_import_creates_missing_apps_dir(self):
+        shutil.rmtree(self.base / "apps")
+        source = self.base / "incoming/New.AppImage"
+        source.parent.mkdir()
+        source.write_bytes(b"\x7fELF\x02\x01\x01\x00AI" + b"\x00" * 64)
+
+        proc = self.run_cli("--import", str(source))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.base / "apps/New.AppImage").is_file())
+
+    def test_import_rejects_invalid_file_and_preserves_existing_file(self):
+        existing = self.make_app("Same.AppImage")
+        existing.write_bytes(b"keep")
+        source = self.base / "incoming/Same.AppImage"
+        source.parent.mkdir()
+        source.write_bytes(b"\x7fELF\x02\x01\x01\x00AI" + b"\x00" * 64)
+        invalid = self.base / "incoming/NotAnApp.AppImage"
+        invalid.write_text("not an AppImage")
+
+        proc = self.run_cli("--import", str(source), "--import", str(invalid))
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertFalse((self.base / "apps/NotAnApp.AppImage").exists())
+        self.assertTrue(source.is_file())
+
+    def test_import_existing_apps_dir_file_is_noop(self):
+        app = self.make_app("Alpha.AppImage")
+        proc = self.run_cli("--import", str(app))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Zaten içe aktarıldı", proc.stdout)
+
+    def test_extra_folder_is_scanned_and_can_be_removed(self):
+        extra = self.base / "extra"
+        extra.mkdir()
+        (extra / "Extra.AppImage").write_bytes(
+            b"\x7fELF\x02\x01\x01\x00AI" + b"\x00" * 64
+        )
+
+        proc = self.run_cli("--add-folder", str(extra))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        config = self.base / "conf/extra_folders.conf"
+        self.assertIn(f"folder={extra}", config.read_text())
+
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.base / "bin/extra").is_file())
+
+        proc = self.run_cli("--remove-folder", str(extra))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(config.read_text(), "")
+
+    def test_import_options_require_a_path(self):
+        for option in ("--import", "--add-folder", "--remove-folder"):
+            proc = self.run_cli(option)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("yol gerekli", proc.stderr)
+        proc = self.run_cli("--import", "--no-net")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("yol gerekli", proc.stderr)
+
+    def test_import_action_cannot_be_combined_with_install(self):
+        proc = self.run_cli("--import", "/tmp/Example.AppImage", "alpha")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("birlikte kullanılamaz", proc.stderr)
+
+    def test_import_supports_non_utf8_filename(self):
+        incoming = os.fsencode(self.base / "incoming")
+        os.mkdir(incoming)
+        raw_source = incoming + b"/NonUtf8-" + bytes([255]) + b".AppImage"
+        payload = bytes([127, 69, 76, 70, 2, 1, 1, 0]) + b"AI" + bytes(64)
+        with open(raw_source, "wb") as handle:
+            handle.write(payload)
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--import", os.fsdecode(raw_source)],
+            env=self.env,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw_destination = (
+            os.fsencode(self.base / "apps") + b"/NonUtf8-" + bytes([255]) + b".AppImage"
+        )
+        self.assertTrue(os.path.isfile(raw_destination))
 
     def test_missing_apps_dir_fails(self):
         shutil.rmtree(self.base / "apps")
@@ -464,10 +613,32 @@ class ListAppsTest(unittest.TestCase):
             with (
                 patch.object(sandbox_config, "APPS_DIR", apps),
                 patch.object(sandbox_config, "BIN_DIR", root / "bin"),
+                patch.object(sandbox_config, "CONFIG_DIR", root / "conf"),
             ):
                 listed = sandbox_config.list_apps()
             self.assertEqual(
                 [name for name, _slug, _wrapped in listed], ["video.appimage"]
+            )
+
+    def test_extra_folders_are_included(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apps = root / "apps"
+            extra = root / "extra"
+            apps.mkdir()
+            extra.mkdir()
+            (apps / "Local.AppImage").write_bytes(b"\0" * 8 + b"AI")
+            (extra / "Remote.AppImage").write_bytes(b"\0" * 8 + b"AI")
+            with (
+                patch.object(sandbox_config, "APPS_DIR", apps),
+                patch.object(sandbox_config, "BIN_DIR", root / "bin"),
+                patch.object(sandbox_config, "CONFIG_DIR", root / "conf"),
+            ):
+                sandbox_config.save_extra_dirs([extra])
+                listed = sandbox_config.list_apps()
+            self.assertEqual(
+                [name for name, _slug, _wrapped in listed],
+                ["Local.AppImage", "Remote.AppImage"],
             )
 
 
@@ -481,13 +652,49 @@ class ConfigFileTest(unittest.TestCase):
                 patch.object(sandbox_config, "CONFIG_DIR", root),
                 patch.object(sandbox_config, "HOME", home),
             ):
-                for separator in ("\r", "\v", "\u2028", "\u0080", "\u0085"):
+                for separator in ("\x00", "\r", "\v", "\u2028", "\u0080", "\u0085"):
                     (root / "alpha.conf").write_bytes(
                         ("net=on\n" + f"path=/tmp/ok{separator}net=off\n").encode()
                     )
                     cfg = sandbox_config.load_config("alpha")
                     self.assertTrue(cfg.flags["net"], repr(separator))
                     self.assertEqual(cfg.rw_paths, [], repr(separator))
+
+    def test_invalid_bytes_follow_wrapper_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            with (
+                patch.object(sandbox_config, "CONFIG_DIR", root),
+                patch.object(sandbox_config, "HOME", home),
+            ):
+                (root / "alpha.conf").write_bytes(b"net=off\n\xff\n")
+                cfg = sandbox_config.load_config("alpha")
+                self.assertFalse(cfg.flags["net"])
+
+                (root / "alpha.conf").write_bytes(b"net=off\x00\n")
+                cfg = sandbox_config.load_config("alpha")
+                self.assertTrue(cfg.flags["net"])
+
+    def test_non_utf8_path_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            raw_path = os.fsencode(root / "shared") + b"\xff"
+            os.mkdir(raw_path)
+            path = os.fsdecode(raw_path)
+            with (
+                patch.object(sandbox_config, "CONFIG_DIR", root),
+                patch.object(sandbox_config, "HOME", home),
+            ):
+                cfg = sandbox_config.AppConfig()
+                cfg.rw_paths = [path]
+                sandbox_config.save_config("alpha", cfg)
+                loaded = sandbox_config.load_config("alpha")
+            self.assertEqual(loaded.rw_paths, [path])
+            self.assertIn(b"\xff", (root / "alpha.conf").read_bytes())
 
     def test_crlf_config_is_supported(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -510,6 +717,19 @@ class ConfigFileTest(unittest.TestCase):
                 (root / "alpha.conf").write_bytes(b"net=off\r")
                 cfg = sandbox_config.load_config("alpha")
                 self.assertFalse(cfg.flags["net"])
+
+    def test_extra_dirs_round_trip_and_reject_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_path = os.fsencode(root / "extra") + bytes([255])
+            os.mkdir(raw_path)
+            path = Path(os.fsdecode(raw_path))
+            with patch.object(sandbox_config, "CONFIG_DIR", root):
+                sandbox_config.save_extra_dirs([path])
+                self.assertEqual(sandbox_config.load_extra_dirs(), [path])
+                with self.assertRaises(ValueError):
+                    sandbox_config.save_extra_dirs([Path("/tmp/bad\nfolder=/etc")])
+                self.assertEqual(sandbox_config.load_extra_dirs(), [path])
 
 
 class PathRulesTest(unittest.TestCase):

@@ -14,9 +14,14 @@ from sandbox_config import (
     APPS_DIR,
     BIN_DIR,
     CONFIG_DIR,
+    canonical_path,
     HOME,
     is_appimage,
+    is_valid_folder_path,
     is_wrapper,
+    iter_app_files,
+    load_extra_dirs,
+    save_extra_dirs,
     slugify,
     strip_appimage_suffix,
 )
@@ -27,6 +32,8 @@ ICON_ROOT = Path(os.environ.get("ICON_ROOT", HOME / ".local/share/icons/hicolor"
 
 NO_NET = 0
 REMOVE = 0
+ACTION = ""
+ACTION_VALUES: list[str] = []
 
 # Sarmalayıcının çalışma anı gövdesi. Başlık (TARGET_APP= vb.) ayrıca yazılır.
 WRAPPER_BODY = r"""# Ayarlar her başlatmada $CONF dosyasından okunur (satır: anahtar=değer).
@@ -70,7 +77,8 @@ if [ -r "$CONF" ]; then
                 fi
                 ;;
         esac
-    done <"$CONF"
+    # Bash read NUL baytlarını siler; SOH'a çevirerek kontrol kuralıyla reddederiz.
+    done < <(tr '\000' '\001' <"$CONF")
 fi
 
 if [ "${1:-}" = "--no-net" ]; then
@@ -125,25 +133,67 @@ def usage(stream=sys.stdout) -> None:
     prog = Path(sys.argv[0]).name
     print(
         f"""Kullanım: {prog} [--no-net | --remove] [UYGULAMA ...]
+       {prog} --import DOSYA [...]
+       {prog} --add-folder KLASÖR [...]
+       {prog} --remove-folder KLASÖR [...]
 
   --no-net   Üretilen sarmalayıcılar varsayılan olarak ağ erişimini kapatır
   --remove   Sarmalayıcıları siler, kısayolları doğrudan AppImage'e geri çevirir
              (sandbox verisi ~/.sandboxes altında korunur; UYGULAMA verilirse
              yalnızca seçilenler işlenir)
+  --import   AppImage dosyasını APPS_DIR altına kopyalar; mevcut dosyaları
+             üzerine yazmaz. Birden fazla dosya için seçeneği tekrarlayın.
+  --add-folder
+             APPS_DIR ile birlikte taranacak ek klasör ekler.
+  --remove-folder
+             Ek tarama klasörünü listeden kaldırır.
   UYGULAMA   Yalnızca bu uygulamaları işle (yol, dosya adı veya slug)
   -h, --help Bu yardımı gösterir
 
+İçe aktarma ve klasör seçenekleri normal kurulum veya kaldırma ile birlikte
+kullanılamaz; yalnızca dosyaları/klasör listesini değiştirir.
+
 Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
-Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (appimage-gui ile düzenlenir)""",
+Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (appimage-gui ile düzenlenir)
+Ek tarama klasörleri: {CONFIG_DIR}/extra_folders.conf""",
         file=stream,
     )
 
 
 def parse_args() -> list[str]:
     """Seçenekleri işler; kalan konumsal uygulama seçimlerini döndürür."""
-    global NO_NET, REMOVE
+    global NO_NET, REMOVE, ACTION, ACTION_VALUES
+    NO_NET = 0
+    REMOVE = 0
+    ACTION = ""
+    ACTION_VALUES = []
     selectors: list[str] = []
-    for arg in sys.argv[1:]:
+    args = sys.argv[1:]
+    index = 0
+    action_options = {
+        "--import": "import",
+        "--add-folder": "add-folder",
+        "--remove-folder": "remove-folder",
+    }
+    while index < len(args):
+        arg = args[index]
+        action = action_options.get(arg)
+        if action is not None:
+            if index + 1 >= len(args) or args[index + 1].startswith("-"):
+                print(f"{arg} için bir yol gerekli", file=sys.stderr)
+                usage(sys.stderr)
+                sys.exit(2)
+            if ACTION and ACTION != action:
+                print(
+                    "İçe aktarma ve klasör seçenekleri birlikte kullanılamaz",
+                    file=sys.stderr,
+                )
+                usage(sys.stderr)
+                sys.exit(2)
+            ACTION = action
+            ACTION_VALUES.append(args[index + 1])
+            index += 2
+            continue
         if arg == "--no-net":
             NO_NET = 1
         elif arg == "--remove":
@@ -157,14 +207,28 @@ def parse_args() -> list[str]:
             sys.exit(2)
         else:
             selectors.append(arg)
+        index += 1
     if NO_NET and REMOVE:
         print("--no-net ve --remove birlikte kullanılamaz", file=sys.stderr)
+        usage(sys.stderr)
+        sys.exit(2)
+    if ACTION and (NO_NET or REMOVE or selectors):
+        print(
+            "İçe aktarma/klasör seçenekleri normal kurulum seçenekleriyle "
+            "birlikte kullanılamaz",
+            file=sys.stderr,
+        )
         usage(sys.stderr)
         sys.exit(2)
     return selectors
 
 
 def check_environment() -> None:
+    if ACTION == "import":
+        APPS_DIR.mkdir(parents=True, exist_ok=True)
+        return
+    if ACTION:
+        return
     if not REMOVE and shutil.which("firejail") is None:
         print(
             "firejail bulunamadı. Kurmak için: sudo apt install firejail",
@@ -180,30 +244,14 @@ def check_environment() -> None:
 
 
 def iter_appimages() -> list[Path]:
-    """APPS_DIR altında en fazla 2 seviye derinlikteki dosyaları sıralı döndürür."""
-    found: list[Path] = []
+    """Varsayılan ve ek klasörlerdeki dosyaları sıralı döndürür."""
 
-    def walk(directory: Path, depth: int) -> None:
-        try:
-            entries = list(os.scandir(directory))
-        except OSError as err:
-            print(f"Klasör okunamadı: {directory} ({err})", file=sys.stderr)
-            return
-        for entry in entries:
-            path = Path(entry.path)
-            try:
-                if entry.is_file(follow_symlinks=True):
-                    found.append(path)
-                elif depth + 1 < 2 and entry.is_dir(follow_symlinks=True):
-                    walk(path, depth + 1)
-            except OSError as err:
-                print(f"Atlandı (erişilemedi): {path} ({err})", file=sys.stderr)
+    def report(path: Path, err: OSError) -> None:
+        print(f"Klasör/dosya okunamadı: {path} ({err})", file=sys.stderr)
 
-    walk(APPS_DIR, 0)
     # Eski `sort -z` yerine deterministik bayt sırası: aynı slug'lı dosyalarda
     # seçim yerel ayardan bağımsız olsun.
-    found.sort(key=lambda path: os.fsencode(str(path)))
-    return found
+    return iter_app_files(on_error=report)
 
 
 def matching_selectors(app: Path, slug: str, selectors: list[str]) -> set[str]:
@@ -383,14 +431,28 @@ def extract_icon(app: Path, slug: str) -> str:
     return ""
 
 
+def _desktop_clean(value: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+
+
 def _desktop_text(value: str) -> str:
     """.desktop değerine satır enjeksiyonu yapamayacak biçimde temizler."""
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
-    return cleaned.replace("\\", "\\\\")
+    return _desktop_clean(value).replace("\\", "\\\\")
 
 
 def _desktop_exec_value(value: str) -> str:
-    return _desktop_text(value).replace('"', '\\"').replace("%", "%%")
+    """Exec içindeki tırnaklı argüman için Desktop kaçışlarını uygular."""
+    escaped: list[str] = []
+    for char in _desktop_clean(value):
+        if char == "\\":
+            escaped.append(r"\\\\")
+        elif char in ('"', "$", "`"):
+            escaped.append(r"\\" + char)
+        elif char == "%":
+            escaped.append("%%")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
 
 
 def desktop_exec_arg(path: Path) -> str:
@@ -532,9 +594,165 @@ def update_desktop_database() -> None:
         )
 
 
+def _action_path(value: str) -> Path:
+    expanded = os.path.expanduser(value)
+    if not is_valid_folder_path(expanded):
+        raise ValueError(f"Geçersiz mutlak yol: {value}")
+    try:
+        return Path(expanded).resolve(strict=False)
+    except (OSError, RuntimeError) as err:
+        raise ValueError(f"Yol çözümlenemedi: {value} ({err})") from err
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        return first.samefile(second)
+    except (OSError, ValueError):
+        return False
+
+
+def _copy_appimage(source: Path, destination: Path) -> None:
+    created = False
+    try:
+        with source.open("rb") as src:
+            with destination.open("xb") as dst:
+                created = True
+                shutil.copyfileobj(src, dst)
+        shutil.copystat(source, destination)
+        destination.chmod(destination.stat().st_mode | 0o111)
+    except BaseException:
+        if created:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def import_appimages(values: list[str]) -> int:
+    imported = 0
+    skipped = 0
+    failed = False
+    for value in values:
+        try:
+            source = _action_path(value)
+        except ValueError as err:
+            print(err, file=sys.stderr)
+            failed = True
+            skipped += 1
+            continue
+        if not source.is_file() or not is_appimage(source):
+            print(f"Geçerli AppImage dosyası değil: {source}", file=sys.stderr)
+            failed = True
+            skipped += 1
+            continue
+
+        destination = APPS_DIR / source.name
+        try:
+            if destination.exists() or destination.is_symlink():
+                if _same_file(source, destination):
+                    print(f"Zaten içe aktarıldı: {destination}")
+                    continue
+                print(
+                    f"Hedef dosya zaten var; üzerine yazılmadı: {destination}",
+                    file=sys.stderr,
+                )
+                failed = True
+                skipped += 1
+                continue
+            _copy_appimage(source, destination)
+        except FileExistsError:
+            print(
+                f"Hedef dosya zaten var; üzerine yazılmadı: {destination}",
+                file=sys.stderr,
+            )
+            failed = True
+            skipped += 1
+            continue
+        except OSError as err:
+            print(f"İçe aktarılamadı: {source} ({err})", file=sys.stderr)
+            failed = True
+            skipped += 1
+            continue
+        print(f"AppImage içe aktarıldı: {destination}")
+        imported += 1
+    print(f"İçe aktarılan uygulama: {imported} (atlanan: {skipped})")
+    return 1 if failed else 0
+
+
+def add_folders(values: list[str]) -> int:
+    directories = load_extra_dirs()
+    added: list[Path] = []
+    failed = False
+    for value in values:
+        try:
+            path = _action_path(value)
+        except ValueError as err:
+            print(err, file=sys.stderr)
+            failed = True
+            continue
+        if not path.is_dir():
+            print(f"Klasör bulunamadı: {path}", file=sys.stderr)
+            failed = True
+            continue
+        if canonical_path(path) == canonical_path(APPS_DIR) or path in directories:
+            print(f"Zaten tarama klasörü: {path}")
+            continue
+        directories.append(path)
+        added.append(path)
+    if added:
+        try:
+            save_extra_dirs(directories)
+        except (OSError, ValueError) as err:
+            print(f"Klasör listesi kaydedilemedi: {err}", file=sys.stderr)
+            return 1
+        for path in added:
+            print(f"Ek tarama klasörü eklendi: {path}")
+    print(f"Ek tarama klasörü sayısı: {len(directories)}")
+    return 1 if failed else 0
+
+
+def remove_folders(values: list[str]) -> int:
+    directories = load_extra_dirs()
+    removed: list[Path] = []
+    failed = False
+    for value in values:
+        try:
+            path = _action_path(value)
+        except ValueError as err:
+            print(err, file=sys.stderr)
+            failed = True
+            continue
+        remaining = [
+            directory for directory in directories if canonical_path(directory) != path
+        ]
+        if len(remaining) == len(directories):
+            print(f"Ek klasör listede değil: {path}", file=sys.stderr)
+            failed = True
+            continue
+        directories = remaining
+        removed.append(path)
+    if removed:
+        try:
+            save_extra_dirs(directories)
+        except (OSError, ValueError) as err:
+            print(f"Klasör listesi kaydedilemedi: {err}", file=sys.stderr)
+            return 1
+        for path in removed:
+            print(f"Ek tarama klasörü kaldırıldı: {path}")
+    print(f"Ek tarama klasörü sayısı: {len(directories)}")
+    return 1 if failed else 0
+
+
 def main() -> int:
     selectors = parse_args()
     check_environment()
+    if ACTION == "import":
+        return import_appimages(ACTION_VALUES)
+    if ACTION == "add-folder":
+        return add_folders(ACTION_VALUES)
+    if ACTION == "remove-folder":
+        return remove_folders(ACTION_VALUES)
 
     found = 0
     skipped = 0
@@ -616,10 +834,10 @@ def main() -> int:
             f"Kaldırılan uygulama: {found} (atlanan: {skipped}). "
             f"Sandbox verisi korundu: {SANDBOX_ROOT}"
         )
-        if selectors and found == 0:
-            return 1
     else:
         print(f"Toplam işlenen uygulama: {found} (atlanan: {skipped})")
+    if selectors and found == 0:
+        return 1
     return 0
 
 

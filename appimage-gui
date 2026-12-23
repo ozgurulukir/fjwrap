@@ -13,6 +13,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
+from import_dialog import ImportDialog  # noqa: E402
 from sandbox_config import APPS_DIR, list_apps  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
 
@@ -185,6 +186,16 @@ class Window(Gtk.ApplicationWindow):
 
         self.spinner = Gtk.Spinner(visible=False, valign=Gtk.Align.CENTER)
         header.pack_start(self.spinner)
+
+        self.import_btn = Gtk.Button(
+            icon_name="preferences-system-symbolic",
+            tooltip_text="İçe aktar ve ek tarama klasörleri",
+        )
+        self.import_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["İçe aktar ve klasör ayarları"]
+        )
+        self.import_btn.connect("clicked", self.on_import_clicked)
+        header.pack_end(self.import_btn)
 
         self.refresh_btn = Gtk.Button(
             icon_name="view-refresh-symbolic", tooltip_text="Listeyi yenile (Ctrl+R)"
@@ -505,6 +516,7 @@ class Window(Gtk.ApplicationWindow):
         )
 
         self.refresh_btn.set_sensitive(idle)
+        self.import_btn.set_sensitive(idle)
         self.no_net.set_sensitive(idle)
         self.search_entry.set_sensitive(idle and has_apps)
         self.select_all_btn.set_sensitive(idle and bool(self._visible_slugs))
@@ -558,6 +570,14 @@ class Window(Gtk.ApplicationWindow):
         self.info_revealer.set_reveal_child(False)
         self._info_timer = 0
         return GLib.SOURCE_REMOVE
+
+    def on_import_clicked(self, _button):
+        self.import_dialog = ImportDialog(self, self.import_files, self.refresh)
+        self.import_dialog.present()
+
+    def import_files(self, paths: list[str]) -> None:
+        args = [item for path in paths for item in ("--import", path)]
+        self.run_script(args)
 
     def on_settings(self, _button, name: str, slug: str):
         def saved(_slug):

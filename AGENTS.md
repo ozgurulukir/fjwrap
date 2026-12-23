@@ -1,15 +1,18 @@
 # AGENTS.md — appimag
 
-AppImage'ları firejail sandbox içinde çalıştıran küçük bir araç seti. Beş dosya,
-bağımlılık yöneticisi/README yok. Arayüz metinleri ve yorumlar Türkçe, tanımlayıcılar İngilizce.
+AppImage'ları firejail sandbox içinde çalıştıran küçük bir araç seti. Altı kod dosyası,
+bağımlılık yöneticisi/README yok; `TECH_DEBT_AUDIT.md` inceleme çıktısıdır.
+Arayüz metinleri ve yorumlar Türkçe, tanımlayıcılar İngilizce.
 
 ## Dosyalar
 
-- `appimage` — Python CLI (uzantısız, çalıştırılabilir shebang: `./appimage` veya `python3 appimage`). `~/Applications` altındaki AppImage'ları tarar, `~/.local/bin/<slug>` sarmalayıcıları üretir, GNOME `.desktop` kısayollarını günceller/oluşturur. `--no-net`, `--remove`, `-h` seçenekleri ve isteğe bağlı uygulama seçimleri (yol, dosya adı veya slug). Ürettiği çalışma anı sarmalayıcısı bash'tir.
-- `appimage-gui` — GTK4 arayüz (Python, çalıştırılabilir shebang). `appimage` CLI'ını çağırır, uygulamaları listeler, seçilenler için kurulum/kaldırma başlatır, ayar penceresini açar.
-- `sandbox_config.py` — paylaşılan `.conf` biçimi, uygulama listesi, slugify, AppImage/sarmalayıcı tespiti. Hem GUI hem `appimage` CLI'ı ile ortak sözleşme.
+- `appimage` — Python CLI (uzantısız, çalıştırılabilir shebang: `./appimage` veya `python3 appimage`). `~/Applications` ve ek klasörlerdeki AppImage'ları tarar, `~/.local/bin/<slug>` sarmalayıcıları üretir, GNOME `.desktop` kısayollarını günceller/oluşturur. `--no-net`, `--remove`, `--import`, `--add-folder`, `--remove-folder`, `-h` seçenekleri ve isteğe bağlı uygulama seçimleri (yol, dosya adı veya slug). Ürettiği çalışma anı sarmalayıcısı bash'tir.
+- `appimage-gui` — GTK4 arayüz (Python, çalıştırılabilir shebang). `appimage` CLI'ını çağırır, uygulamaları listeler, seçilenler için kurulum/kaldırma başlatır, ayar penceresini ve içe aktarma diyalogunu açar.
+- `sandbox_config.py` — paylaşılan `.conf` biçimi, uygulama listesi/taraması, slugify, AppImage/sarmalayıcı tespiti ve ek klasör yapılandırması. Hem GUI hem `appimage` CLI'ı ile ortak sözleşme.
 - `settings_dialog.py` — uygulama başına firejail ayarları penceresi (GTK4).
+- `import_dialog.py` — AppImage dosyası içe aktarma ve ek tarama klasörü diyalogu (GTK4).
 - `test_appimage.py` — `appimage` CLI'ı için stdlib `unittest` uçtan uca testleri; tüm dizinleri geçici bir yere yönlendirir.
+- `TECH_DEBT_AUDIT.md` — kod incelemesinin bulguları, düzeltmeleri ve açık soruları.
 
 ## Komutlar
 
@@ -17,6 +20,8 @@ bağımlılık yöneticisi/README yok. Arayüz metinleri ve yorumlar Türkçe, t
 ./appimage               # sarmalayıcıları kur/güncelle
 ./appimage --no-net      # varsayılan ağ kapalı
 ./appimage --remove      # sarmalayıcıları sil, kısayolları AppImage'e geri çevir
+./appimage --import /yol/Uygulama.AppImage  # APPS_DIR altına kopyala
+./appimage --add-folder /yol/EkKlasor       # ek tarama klasörü ekle
 ./appimage-gui           # GTK4 arayüz (python3 appimage-gui de olur)
 ruff check . && ruff format --check .   # lint/format (config yok, varsayılan ayarlar)
 ```
@@ -25,7 +30,8 @@ Gereksinimler: çalıştırmak için `firejail` zorunlu; ikon çıkarma için `u
 
 ## Değiştirmeden önce bilinmesi gereken ortak kurallar
 
-- **`.conf` biçimi iki yerde ayrıştırılır**: `appimage` (gömülü sarmalayıcı bash bloğu) ve `sandbox_config.py`. Satır biçimi `key=value`; bayraklar `net|sound|gpu|devices|caps_drop|seccomp` = `on|off`; `path=` yazılabilir, `ropath=` salt okunur yol. Bir tarafı değiştirirsen diğerini de güncelle.
+- **Uygulama başına `.conf` biçimi iki yerde ayrıştırılır**: `appimage` (gömülü sarmalayıcı bash bloğu) ve `sandbox_config.py`. Satır biçimi `key=value`; bayraklar `net|sound|gpu|devices|caps_drop|seccomp` = `on|off`; `path=` yazılabilir, `ropath=` salt okunur yol. Bir tarafı değiştirirsen diğerini de güncelle.
+- **Ek tarama klasörleri**: `CONFIG_DIR/extra_folders.conf` dosyasında `folder=/mutlak/yol` satırları tutulur. CLI ve GUI aynı `sandbox_config.iter_app_files` taramasını kullanır; içe aktarma mevcut dosyaların üzerine yazmaz.
 - **`slugify` tek kaynak**: `sandbox_config.py`. CLI da aynı kuralı kullanır; eski bash sürümüyle uyum için yalnızca ASCII harfler küçültülür ve `.desktop` sonra `.AppImage` soneki silinir.
 - **Sarmalayıcı imzası `TARGET_APP=`**: sarmalayıcılar bu satırla tanınır (`is_wrapper`). İmzayı değiştirme.
 - **AppImage tespiti**: dosyanın 8. baytından itibaren 2 bayt `AI` (`sandbox_config.is_appimage`, CLI ve GUI ortak).
