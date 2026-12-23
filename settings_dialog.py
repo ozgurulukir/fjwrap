@@ -1,5 +1,6 @@
 """Uygulama başına firejail ayarları penceresi (GTK4)."""
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import gi
@@ -18,6 +19,56 @@ FLAG_DESCRIPTIONS: dict[str, str] = {
     "caps_drop": "Linux yeteneklerini (capabilities) kaldırarak izinleri daraltır.",
     "seccomp": "Sistem çağrılarını süzerek saldırı yüzeyini daraltır.",
 }
+
+
+@dataclass(frozen=True)
+class PathClassification:
+    rw_paths: list[str]
+    ro_paths: list[str]
+    invalid: list[str]
+    duplicates: list[str]
+    error: str | None = None
+
+
+def _classify_paths(rows: list[tuple[str, bool]]) -> PathClassification:
+    """Yol satırlarını okunur/salt okunur, geçersiz ve yineler olarak ayırır."""
+    rw_paths: list[str] = []
+    ro_paths: list[str] = []
+    invalid: list[str] = []
+    duplicates: list[str] = []
+    seen: set[str] = set()
+    for path, read_only in rows:
+        if not is_valid_path(path):
+            invalid.append(path)
+            continue
+        if path in seen:
+            duplicates.append(path)
+            continue
+        seen.add(path)
+        (ro_paths if read_only else rw_paths).append(path)
+    if invalid:
+        return PathClassification(
+            [],
+            [],
+            invalid,
+            duplicates,
+            (
+                f"Geçersiz yol: {invalid[0]}. Mutlak, '..' içermeyen ve "
+                "ev dizini olmayan bir yol seçin ya da satırı kaldırın."
+            ),
+        )
+    if duplicates:
+        return PathClassification(
+            [],
+            [],
+            invalid,
+            duplicates,
+            (
+                f"Aynı yol birden fazla kez listelenmiş: {duplicates[0]}. "
+                "Fazla satırı kaldırın."
+            ),
+        )
+    return PathClassification(rw_paths, ro_paths, invalid, duplicates)
 
 
 def _make_paths_placeholder() -> Gtk.Widget:
@@ -295,38 +346,23 @@ class SettingsDialog(Gtk.Window):
 
     def on_save(self, _button):
         self._show_error("")
+        rows = self.existing_paths()
+        result = _classify_paths(
+            [(row.path, row.ro_check.get_active()) for row in rows]
+        )
+        bad_paths = set(result.invalid) | set(result.duplicates)
+        for row in rows:
+            if row.path in bad_paths:
+                row.path_lbl.add_css_class("invalid-path")
+            else:
+                row.path_lbl.remove_css_class("invalid-path")
+        if result.error:
+            self._show_error(result.error)
+            return
         cfg = AppConfig()
         cfg.flags = {key: sw.get_active() for key, sw in self.switches.items()}
-        invalid_row = None
-        duplicate_rows: list[Gtk.Box] = []
-        seen: set[str] = set()
-        for row in self.existing_paths():
-            if not is_valid_path(row.path):
-                row.path_lbl.add_css_class("invalid-path")
-                if invalid_row is None:
-                    invalid_row = row
-                continue
-            row.path_lbl.remove_css_class("invalid-path")
-            if row.path in seen:
-                row.path_lbl.add_css_class("invalid-path")
-                duplicate_rows.append(row)
-                continue
-            seen.add(row.path)
-            (cfg.ro_paths if row.ro_check.get_active() else cfg.rw_paths).append(
-                row.path
-            )
-        if invalid_row is not None:
-            self._show_error(
-                f"Geçersiz yol: {invalid_row.path}. Mutlak, '..' içermeyen ve "
-                "ev dizini olmayan bir yol seçin ya da satırı kaldırın."
-            )
-            return
-        if duplicate_rows:
-            self._show_error(
-                f"Aynı yol birden fazla kez listelenmiş: {duplicate_rows[0].path}. "
-                "Fazla satırı kaldırın."
-            )
-            return
+        cfg.rw_paths = result.rw_paths
+        cfg.ro_paths = result.ro_paths
         try:
             save_config(self.slug, cfg)
         except (OSError, ValueError) as err:

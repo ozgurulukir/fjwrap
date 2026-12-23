@@ -15,7 +15,7 @@ from sandbox_config import HOME, is_valid_path, slugify
 SCRIPT = Path(__file__).resolve().parent / "appimage"
 
 
-class AppImageCliTest(unittest.TestCase):
+class CliFixture(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
@@ -76,9 +76,15 @@ class AppImageCliTest(unittest.TestCase):
             text=True,
             env=self.env,
         )
-        argv = log.read_text().splitlines() if log.exists() else []
+        argv = (
+            log.read_bytes().decode("utf-8", "surrogateescape").splitlines()
+            if log.exists()
+            else []
+        )
         return argv, proc
 
+
+class AppImageCliTest(CliFixture):
     def test_install_creates_wrapper_and_updates_desktop(self):
         app = self.make_app("Alpha.AppImage")
         self.seed_icon("alpha")
@@ -124,6 +130,30 @@ class AppImageCliTest(unittest.TestCase):
         self.assertEqual(editor.read_text(), editor_text)
         self.assertEqual(not_alpha.read_text(), not_alpha_text)
         self.assertEqual(other.read_text(), other_text)
+
+    def test_unrelated_desktop_entry_with_same_name_is_not_hijacked(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        desktop_dir = self.base / "desktop"
+        system_entry = desktop_dir / "system-alpha.desktop"
+        original = (
+            "[Desktop Entry]\nType=Application\nName=Alpha\nExec=/usr/bin/alpha %U\n"
+        )
+        system_entry.write_text(original)
+        handler_entry = desktop_dir / "org.example.Handler.desktop"
+        handler_original = (
+            "[Desktop Entry]\nType=Application\nName=Alpha Handler\n"
+            "Exec=/usr/bin/alpha-handler %U\n"
+        )
+        handler_entry.write_text(handler_original)
+
+        self.assertEqual(self.run_cli().returncode, 0)
+        self.assertEqual(system_entry.read_text(), original)
+        self.assertEqual(handler_entry.read_text(), handler_original)
+
+        self.assertEqual(self.run_cli("--remove").returncode, 0)
+        self.assertEqual(system_entry.read_text(), original)
+        self.assertEqual(handler_entry.read_text(), handler_original)
 
     def test_no_net_sets_wrapper_default(self):
         self.make_app("Alpha.AppImage")
@@ -581,6 +611,27 @@ class AppImageCliTest(unittest.TestCase):
         )
         self.assertTrue(os.path.isfile(raw_destination))
 
+    def test_install_supports_non_utf8_filename(self):
+        raw_app = os.fsencode(self.base / "apps") + b"/Bad-\xff.AppImage"
+        with open(raw_app, "wb") as handle:
+            handle.write(b"\x7fELF\x02\x01\x01\x00AI" + b"\0" * 64)
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT)], env=self.env, capture_output=True
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        self.assertTrue((self.base / "bin/bad").is_file())
+        self.assertTrue((self.base / "desktop/bad.desktop").is_file())
+        self.assertIn(b"\\udcff", proc.stdout)
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--remove"], env=self.env, capture_output=True
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        self.assertFalse((self.base / "bin/bad").exists())
+
     def test_missing_apps_dir_fails(self):
         shutil.rmtree(self.base / "apps")
         proc = self.run_cli()
@@ -730,6 +781,145 @@ class ConfigFileTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sandbox_config.save_extra_dirs([Path("/tmp/bad\nfolder=/etc")])
                 self.assertEqual(sandbox_config.load_extra_dirs(), [path])
+
+
+class ConfigParityTest(CliFixture):
+    """Python ve üretilen Bash sarmalayıcısının .conf yorumlamasını karşılaştırır."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        self.assertEqual(self.run_cli().returncode, 0)
+        self.home = Path(self.env["HOME"])
+        self.shared = self.base / "shared"
+        self.shared.mkdir()
+        self.conf = self.base / "conf/alpha.conf"
+
+    def _python_firejail_args(self, cfg) -> list[str]:
+        """load_config sonucunu Bash sarmalayıcısının kurallarıyla argümana çevirir."""
+        home_real = self.home.resolve()
+        path_args = [(path, False) for path in cfg.rw_paths] + [
+            (path, True) for path in cfg.ro_paths
+        ]
+        path_args = [
+            (path, read_only)
+            for path, read_only in path_args
+            if os.path.exists(path)
+            and not (
+                Path(path).resolve() == home_real
+                or home_real.is_relative_to(Path(path).resolve())
+            )
+        ]
+
+        args: list[str] = []
+        flag_map = {
+            "net": "--net=none",
+            "sound": "--nosound",
+            "gpu": "--no3d",
+            "devices": "--private-dev",
+            "caps_drop": "--caps.drop=all",
+            "seccomp": "--seccomp",
+        }
+        for key, flag in flag_map.items():
+            enabled = (
+                not cfg.flags[key]
+                if key in ("net", "sound", "gpu", "devices")
+                else cfg.flags[key]
+            )
+            if enabled:
+                args.append(flag)
+
+        home_prefix = f"{self.home}/"
+        home_paths = [p for p, _ro in path_args if p.startswith(home_prefix)]
+        tmp_paths = [
+            p
+            for p, _ro in path_args
+            if not p.startswith(home_prefix) and (p == "/tmp" or p.startswith("/tmp/"))
+        ]
+        args += [f"--whitelist={p}" for p in home_paths]
+        args += [f"--whitelist={p}" for p in tmp_paths]
+        args += [
+            f"--read-write={p}"
+            for p, ro in path_args
+            if not ro and not p.startswith(home_prefix)
+        ]
+        args += [f"--read-only={p}" for p, ro in path_args if ro]
+        return args
+
+    def assert_parity(self, payload: bytes) -> None:
+        self.conf.write_bytes(payload)
+        with (
+            patch.object(sandbox_config, "HOME", self.home),
+            patch.object(sandbox_config, "CONFIG_DIR", self.base / "conf"),
+        ):
+            cfg = sandbox_config.load_config("alpha")
+        expected = self._python_firejail_args(cfg)
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        base_args = {
+            "--appimage",
+            "--noprofile",
+            "--private-tmp",
+            f"--private={self.base}/sandbox/alpha",
+            f"--whitelist={self.base}/sandbox/alpha",
+        }
+        actual = [
+            arg
+            for arg in argv
+            if arg != str(self.base / "apps/Alpha.AppImage")
+            and not arg.startswith("HOME=")
+            and arg not in base_args
+        ]
+        self.assertEqual(actual, expected)
+
+    def test_flag_and_line_parity(self):
+        cases = {
+            "normal_crlf": b"net=off\r\nsound=off\r\n"
+            + f"path={self.shared}\r\n".encode(),
+            "no_final_newline": b"net=off",
+            "invalid_values": b"net=yes\nsound=ON\ncaps_drop=1\n",
+            "nul_in_flag": b"net=off\x00\n",
+            "stray_invalid_utf8_line": b"net=off\n\xff\nsound=off\n",
+            "nonexistent_path": b"path=/tmp/appimag-parity-missing-dir\n",
+            "traversal_and_relative": b"path=relative/path\nropath=/tmp/../etc\n",
+            "home_aliases": (
+                f"path={self.home}/\npath={self.home}/.\npath={self.home}\n"
+                f"path={self.home.parent}\npath=/\n"
+            ).encode(),
+            "duplicates_and_mixed": (
+                f"path={self.shared}\nropath={self.shared}\npath={self.base}\n"
+            ).encode(),
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                self.assert_parity(payload)
+
+    def test_control_character_parity(self):
+        for sep in (
+            b"\x00",
+            b"\r",
+            b"\v",
+            b"\x01",
+            b"\x7f",
+            b"\xc2\x85",
+            "\u2028".encode(),
+            "\u2029".encode(),
+        ):
+            with self.subTest(sep=sep):
+                self.assert_parity(
+                    b"net=on\n" + f"path={self.shared}".encode() + sep + b"net=off\n"
+                )
+
+    def test_symlink_to_home_parity(self):
+        link = self.base / "home-link"
+        link.symlink_to(self.home, target_is_directory=True)
+        self.assert_parity(f"path={link}\n".encode())
+
+    def test_non_utf8_path_parity(self):
+        raw_dir = os.fsencode(self.base) + b"/shared-\xff"
+        os.mkdir(raw_dir)
+        self.assert_parity(b"path=" + raw_dir + b"\n")
 
 
 class PathRulesTest(unittest.TestCase):

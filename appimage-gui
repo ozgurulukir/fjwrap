@@ -121,6 +121,20 @@ def _fold(text: str) -> str:
     return stripped.replace("ı", "i")
 
 
+def _import_args(paths: list[str]) -> list[str]:
+    return [item for path in paths for item in ("--import", path)]
+
+
+def _install_args(slugs: list[str], no_net: bool) -> list[str]:
+    return (["--no-net"] if no_net else []) + slugs
+
+
+def _wrapped_slugs(
+    apps: list[tuple[str, str, bool]], selected: set[str]
+) -> list[str]:
+    return [slug for _name, slug, wrapped in apps if wrapped and slug in selected]
+
+
 def _make_empty_placeholder(icon_name: str, title: str, detail: str) -> Gtk.Widget:
     box = Gtk.Box(
         orientation=Gtk.Orientation.VERTICAL,
@@ -424,11 +438,7 @@ class Window(Gtk.ApplicationWindow):
         return sum(1 for _n, _s, wrapped in self._apps if wrapped)
 
     def _selected_wrapped_slugs(self) -> list[str]:
-        return [
-            slug
-            for _name, slug, wrapped in self._apps
-            if wrapped and slug in self._selected
-        ]
+        return _wrapped_slugs(self._apps, self._selected)
 
     def _on_app_toggled(self, button: Gtk.CheckButton, slug: str) -> None:
         if self._syncing_selection:
@@ -576,8 +586,7 @@ class Window(Gtk.ApplicationWindow):
         self.import_dialog.present()
 
     def import_files(self, paths: list[str]) -> None:
-        args = [item for path in paths for item in ("--import", path)]
-        self.run_script(args)
+        self.run_script(_import_args(paths))
 
     def on_settings(self, _button, name: str, slug: str):
         def saved(_slug):
@@ -653,8 +662,7 @@ class Window(Gtk.ApplicationWindow):
         slugs = sorted(self._selected)
         if not slugs:
             return
-        args = ["--no-net"] if self.no_net.get_active() else []
-        self.run_script([*args, *slugs])
+        self.run_script(_install_args(slugs, self.no_net.get_active()))
 
     def on_remove(self, _button):
         slugs = sorted(self._selected_wrapped_slugs())

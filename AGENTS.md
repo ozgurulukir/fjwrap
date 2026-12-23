@@ -1,6 +1,6 @@
 # AGENTS.md — appimag
 
-AppImage'ları firejail sandbox içinde çalıştıran küçük bir araç seti. Altı kod dosyası,
+AppImage'ları firejail sandbox içinde çalıştıran küçük bir araç seti. Yedi kod dosyası,
 bağımlılık yöneticisi/README yok; `TECH_DEBT_AUDIT.md` inceleme çıktısıdır.
 Arayüz metinleri ve yorumlar Türkçe, tanımlayıcılar İngilizce.
 
@@ -11,7 +11,8 @@ Arayüz metinleri ve yorumlar Türkçe, tanımlayıcılar İngilizce.
 - `sandbox_config.py` — paylaşılan `.conf` biçimi, uygulama listesi/taraması, slugify, AppImage/sarmalayıcı tespiti ve ek klasör yapılandırması. Hem GUI hem `appimage` CLI'ı ile ortak sözleşme.
 - `settings_dialog.py` — uygulama başına firejail ayarları penceresi (GTK4).
 - `import_dialog.py` — AppImage dosyası içe aktarma ve ek tarama klasörü diyalogu (GTK4).
-- `test_appimage.py` — `appimage` CLI'ı için stdlib `unittest` uçtan uca testleri; tüm dizinleri geçici bir yere yönlendirir.
+- `test_appimage.py` — `appimage` CLI'ı ve Python↔Bash `.conf` eşdeğerliği için stdlib `unittest` uçtan uca testleri; tüm dizinleri geçici bir yere yönlendirir.
+- `test_gui.py` — GTK arayüzü/diyaloglarının ekransız (headless) mantık testleri.
 - `TECH_DEBT_AUDIT.md` — kod incelemesinin bulguları, düzeltmeleri ve açık soruları.
 
 ## Komutlar
@@ -30,7 +31,7 @@ Gereksinimler: çalıştırmak için `firejail` zorunlu; ikon çıkarma için `u
 
 ## Değiştirmeden önce bilinmesi gereken ortak kurallar
 
-- **Uygulama başına `.conf` biçimi iki yerde ayrıştırılır**: `appimage` (gömülü sarmalayıcı bash bloğu) ve `sandbox_config.py`. Satır biçimi `key=value`; bayraklar `net|sound|gpu|devices|caps_drop|seccomp` = `on|off`; `path=` yazılabilir, `ropath=` salt okunur yol. Bir tarafı değiştirirsen diğerini de güncelle.
+- **Uygulama başına `.conf` biçimi iki yerde ayrıştırılır**: `appimage` (gömülü sarmalayıcı bash bloğu) ve `sandbox_config.py`. Satır biçimi `key=value`; bayraklar `net|sound|gpu|devices|caps_drop|seccomp` = `on|off`; `path=` yazılabilir, `ropath=` salt okunur yol. Bir tarafı değiştirirsen diğerini de güncelle; `test_appimage.ConfigParityTest` iki tarafın aynı firejail argümanlarını ürettiğini doğrular.
 - **Ek tarama klasörleri**: `CONFIG_DIR/extra_folders.conf` dosyasında `folder=/mutlak/yol` satırları tutulur. CLI ve GUI aynı `sandbox_config.iter_app_files` taramasını kullanır; içe aktarma mevcut dosyaların üzerine yazmaz.
 - **`slugify` tek kaynak**: `sandbox_config.py`. CLI da aynı kuralı kullanır; eski bash sürümüyle uyum için yalnızca ASCII harfler küçültülür ve `.desktop` sonra `.AppImage` soneki silinir.
 - **Sarmalayıcı imzası `TARGET_APP=`**: sarmalayıcılar bu satırla tanınır (`is_wrapper`). İmzayı değiştirme.
@@ -42,7 +43,9 @@ Gereksinimler: çalıştırmak için `firejail` zorunlu; ikon çıkarma için `u
 `appimage` CLI'ını çalıştırmak kullanıcının **gerçek** sistem dizinlerine (`~/.local/bin`, `~/.local/share/applications` vb.) yazar. Testler ve elle denemeler için tüm dizinleri geçici bir yere yönlendir:
 
 ```bash
-python3 -m unittest -v test_appimage   # geçici dizinlerde uçtan uca testler
+python3 -m unittest discover -v        # CLI + eşdeğerlik + ekransız GUI testleri
+python3 -m unittest -v test_appimage   # yalnızca CLI / .conf eşdeğerliği
+ruff check . && ruff format --check .  # CI ve yerel commit kapısı (.githooks/pre-commit)
 
 mkdir -p /tmp/appimag-test/{apps,bin,desktop,conf,icons}
 cp /yol/Bir.AppImage /tmp/appimag-test/apps/
@@ -51,6 +54,8 @@ DESKTOP_DIR=/tmp/appimag-test/desktop CONFIG_DIR=/tmp/appimag-test/conf \
 ICON_ROOT=/tmp/appimag-test/icons SANDBOX_ROOT=/tmp/appimag-test/sandbox \
 ./appimage
 ```
+
+Yerel commit kapısını etkinleştirmek için: `git config core.hooksPath .githooks`. `.github/workflows/tests.yml` aynı lint/test kontrollerini push/PR üzerinde çalıştırır.
 
 ## Notlar
 

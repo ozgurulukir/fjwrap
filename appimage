@@ -35,6 +35,13 @@ REMOVE = 0
 ACTION = ""
 ACTION_VALUES: list[str] = []
 
+
+def _configure_streams() -> None:
+    """Geçersiz UTF-8 baytlı Linux dosya adlarını yazdırırken çökmeyi önler."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
 # Sarmalayıcının çalışma anı gövdesi. Başlık (TARGET_APP= vb.) ayrıca yazılır.
 WRAPPER_BODY = r"""# Ayarlar her başlatmada $CONF dosyasından okunur (satır: anahtar=değer).
 # Anahtarlar: net, sound, gpu, devices, caps_drop, seccomp (on|off); path=, ropath= (mutlak yol).
@@ -555,15 +562,12 @@ def sync_gnome_desktop(
             continue
         lines = text.split("\n")
         exec_line = next((line for line in lines if line.startswith("Exec=")), "")
-        name_line = next((line for line in lines if line.startswith("Name=")), "")
-        name_val = name_line[len("Name=") :]
 
-        name_slug = slugify(name_val)
+        # Kısayol sahipliği yalnızca dosya adı veya tam Exec yoluyla belirlenir;
+        # aynı Name= değerini paylaşan sistem kısayolları asla değiştirilmez.
         file_matches = (
             desktop_file.stem == slug
-            or name_slug == slug
             or desktop_file.stem.startswith(f"{slug}-")
-            or name_slug.startswith(f"{slug}-")
         )
         exec_matches = (
             exec_references_path(exec_line, app)
@@ -745,6 +749,7 @@ def remove_folders(values: list[str]) -> int:
 
 
 def main() -> int:
+    _configure_streams()
     selectors = parse_args()
     check_environment()
     if ACTION == "import":

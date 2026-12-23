@@ -18,6 +18,17 @@ from sandbox_config import (  # noqa: E402
 )
 
 
+def _add_folder_error(path: Path, folders: list[Path], apps_dir: Path) -> str | None:
+    """Yeni ek klasör için hata mesajı; geçerliyse None döndürür."""
+    if not is_valid_folder_path(str(path)):
+        return "Geçersiz klasör yolu seçildi."
+    if canonical_path(path) == canonical_path(apps_dir) or path in folders:
+        return "Bu klasör zaten listede."
+    if not path.is_dir():
+        return "Seçilen yol bir klasör değil."
+    return None
+
+
 class ImportDialog(Gtk.Window):
     def __init__(
         self,
@@ -251,17 +262,9 @@ class ImportDialog(Gtk.Window):
                 if not isinstance(err, GLib.Error):
                     self._show_error(f"Klasör seçilemedi: {err}")
                 return
-            if not is_valid_folder_path(str(path)):
-                self._show_error("Geçersiz klasör yolu seçildi.")
-                return
-            if (
-                canonical_path(path) == canonical_path(APPS_DIR)
-                or path in self._folders
-            ):
-                self._show_error("Bu klasör zaten listede.")
-                return
-            if not path.is_dir():
-                self._show_error("Seçilen yol bir klasör değil.")
+            error = _add_folder_error(path, self._folders, APPS_DIR)
+            if error:
+                self._show_error(error)
                 return
             self._commit_folders([*self._folders, path])
 

@@ -11,6 +11,9 @@ venv/
 # Ruff
 .ruff_cache/
 
+# Kervan yerel durum / yedekleri
+.kervan/
+
 # Ortam / gizli bilgiler
 .env
 .env.*
