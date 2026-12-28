@@ -131,6 +131,37 @@ class AppImageCliTest(CliFixture):
         self.assertEqual(not_alpha.read_text(), not_alpha_text)
         self.assertEqual(other.read_text(), other_text)
 
+    def test_sync_fixes_broken_icon_on_existing_desktop_entry(self):
+        app = self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        desktop_dir = self.base / "desktop"
+
+        # AppImageKit'in oluşturduğu tarz: Exec AppImage'e işaret ediyor,
+        # Icon= hicolor'da karşılığı olmayan bir ad gösteriyor.
+        broken = desktop_dir / "alpha.desktop"
+        broken.write_text(
+            f"[Desktop Entry]\nName=Alpha\nExec={app} %U\nIcon=nonexistent-icon\n"
+        )
+        # Icon= satırı hiç olmayan kısayol.
+        no_icon = desktop_dir / "alpha-handler.desktop"
+        no_icon.write_text(f"[Desktop Entry]\nName=Alpha Handler\nExec={app} %U\n")
+        # Icon= zaten çözümlenebilen kısayol — ikon satırına dokunulmamalı.
+        working = desktop_dir / "alpha-working.desktop"
+        working.write_text(
+            f"[Desktop Entry]\nName=Alpha Working\nExec={app} %U\nIcon=alpha\n"
+        )
+
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        broken_text = broken.read_text()
+        self.assertIn("Icon=alpha\n", broken_text)
+        self.assertNotIn("nonexistent-icon", broken_text)
+        self.assertIn("Icon=alpha\n", no_icon.read_text())
+        # Çözümbilen Icon= değeri korunmalı (Exec güncellenebilir).
+        self.assertIn("Icon=alpha\n", working.read_text())
+        self.assertNotIn("nonexistent", working.read_text())
+
     def test_unrelated_desktop_entry_with_same_name_is_not_hijacked(self):
         self.make_app("Alpha.AppImage")
         self.seed_icon("alpha")
