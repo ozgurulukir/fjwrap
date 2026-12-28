@@ -14,7 +14,13 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from import_dialog import ImportDialog  # noqa: E402
-from sandbox_config import APPS_DIR, list_apps  # noqa: E402
+from sandbox_config import (  # noqa: E402
+    APPS_DIR,
+    PROFILE_LABELS,
+    detect_profile,
+    list_apps,
+    load_config,
+)
 from settings_dialog import SettingsDialog  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent / "appimage"
@@ -201,6 +207,16 @@ class Window(Gtk.ApplicationWindow):
         self.spinner = Gtk.Spinner(visible=False, valign=Gtk.Align.CENTER)
         header.pack_start(self.spinner)
 
+        self.defaults_btn = Gtk.Button(
+            icon_name="preferences-other-symbolic",
+            tooltip_text="Genel sandbox varsayılanları (özel ayarı olmayanlar)",
+        )
+        self.defaults_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["Genel sandbox varsayılanları"]
+        )
+        self.defaults_btn.connect("clicked", self.on_defaults_clicked)
+        header.pack_end(self.defaults_btn)
+
         self.import_btn = Gtk.Button(
             icon_name="preferences-system-symbolic",
             tooltip_text="İçe aktar ve ek tarama klasörleri",
@@ -381,7 +397,12 @@ class Window(Gtk.ApplicationWindow):
         text_box.append(slug_lbl)
         row.append(text_box)
 
-        badge = Gtk.Label(label="Sarmalanmış" if wrapped else "Sarmalanmamış")
+        badge_text = (
+            f"Sandbox: {PROFILE_LABELS[detect_profile(load_config(slug).flags)]}"
+            if wrapped
+            else "Sarmalanmamış"
+        )
+        badge = Gtk.Label(label=badge_text)
         badge.add_css_class("pill-badge")
         badge.add_css_class("pill-ok" if wrapped else "pill-off")
         badge.set_valign(Gtk.Align.CENTER)
@@ -527,6 +548,7 @@ class Window(Gtk.ApplicationWindow):
 
         self.refresh_btn.set_sensitive(idle)
         self.import_btn.set_sensitive(idle)
+        self.defaults_btn.set_sensitive(idle)
         self.no_net.set_sensitive(idle)
         self.search_entry.set_sensitive(idle and has_apps)
         self.select_all_btn.set_sensitive(idle and bool(self._visible_slugs))
@@ -584,6 +606,13 @@ class Window(Gtk.ApplicationWindow):
     def on_import_clicked(self, _button):
         self.import_dialog = ImportDialog(self, self.import_files, self.refresh)
         self.import_dialog.present()
+
+    def on_defaults_clicked(self, _button):
+        def saved(_slug):
+            self.show_message("Genel sandbox varsayılanları kaydedildi.")
+            self.refresh()
+
+        SettingsDialog(self, "Genel", None, saved, defaults=True).present()
 
     def import_files(self, paths: list[str]) -> None:
         self.run_script(_import_args(paths))

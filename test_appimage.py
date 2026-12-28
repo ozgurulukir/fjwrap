@@ -675,6 +675,71 @@ class AppImageCliTest(CliFixture):
         self.assertIn("Bilinmeyen seçenek", proc.stderr)
 
 
+class WrapperRuntimeTest(CliFixture):
+    def install_alpha(self):
+        self.make_app("Alpha.AppImage")
+        self.seed_icon("alpha")
+        self.assertEqual(self.run_cli().returncode, 0)
+
+    def test_defaults_used_until_app_conf_exists(self):
+        self.install_alpha()
+        (self.base / "conf/defaults.conf").write_text("net=off\n")
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--net=none", argv)
+
+        # Uygulamanın kendi conf'u kaydedilince genel varsayılanlar kullanılmaz.
+        (self.base / "conf/alpha.conf").write_text("net=on\n")
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("--net=none", argv)
+
+    def test_unreadable_conf_refuses_launch(self):
+        self.install_alpha()
+        conf = self.base / "conf/alpha.conf"
+        conf.write_text("net=off\n")
+        conf.chmod(0)
+        try:
+            argv, run = self.run_wrapper("alpha")
+        finally:
+            conf.chmod(0o644)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("okunamıyor", run.stderr)
+        self.assertEqual(argv, [])
+
+    def test_own_state_paths_are_skipped(self):
+        self.install_alpha()
+        (self.base / "conf/inner").mkdir()
+        (self.base / "sandbox/other").mkdir()
+        shared = self.base / "shared"
+        shared.mkdir()
+        (self.base / "conf/alpha.conf").write_text(
+            f"path={self.base}/conf/inner\n"
+            f"path={self.base}/sandbox/other\n"
+            f"path={shared}\n"
+        )
+        argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr.count("Sandbox kendi verisi paylaşılamaz"), 2)
+        self.assertNotIn(f"--read-write={self.base}/conf/inner", argv)
+        self.assertNotIn(f"--read-write={self.base}/sandbox/other", argv)
+        self.assertIn(f"--read-write={shared}", argv)
+
+    def test_seed_copies_host_settings_without_overwrite(self):
+        self.install_alpha()
+        gtk = Path(self.env["HOME"]) / ".config/gtk-3.0"
+        gtk.mkdir(parents=True)
+        (gtk / "settings.ini").write_text("host\n")
+        _argv, run = self.run_wrapper("alpha")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        seeded = self.base / "sandbox/alpha/.config/gtk-3.0/settings.ini"
+        self.assertEqual(seeded.read_text(), "host\n")
+
+        (gtk / "settings.ini").write_text("changed\n")
+        self.run_wrapper("alpha")
+        self.assertEqual(seeded.read_text(), "host\n")
+
+
 class SlugifyTest(unittest.TestCase):
     def test_matches_legacy_bash_rules(self):
         self.assertEqual(slugify("İndir.AppImage"), "ndir")
@@ -763,12 +828,14 @@ class ConfigFileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
+            conf = root / "conf"
             home.mkdir()
+            conf.mkdir()
             raw_path = os.fsencode(root / "shared") + b"\xff"
             os.mkdir(raw_path)
             path = os.fsdecode(raw_path)
             with (
-                patch.object(sandbox_config, "CONFIG_DIR", root),
+                patch.object(sandbox_config, "CONFIG_DIR", conf),
                 patch.object(sandbox_config, "HOME", home),
             ):
                 cfg = sandbox_config.AppConfig()
@@ -776,27 +843,29 @@ class ConfigFileTest(unittest.TestCase):
                 sandbox_config.save_config("alpha", cfg)
                 loaded = sandbox_config.load_config("alpha")
             self.assertEqual(loaded.rw_paths, [path])
-            self.assertIn(b"\xff", (root / "alpha.conf").read_bytes())
+            self.assertIn(b"\xff", (conf / "alpha.conf").read_bytes())
 
     def test_crlf_config_is_supported(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
+            conf = root / "conf"
             shared = root / "shared"
             home.mkdir()
+            conf.mkdir()
             shared.mkdir()
             with (
-                patch.object(sandbox_config, "CONFIG_DIR", root),
+                patch.object(sandbox_config, "CONFIG_DIR", conf),
                 patch.object(sandbox_config, "HOME", home),
             ):
-                (root / "alpha.conf").write_bytes(
+                (conf / "alpha.conf").write_bytes(
                     b"net=off\r\n" + f"path={shared}\r\n".encode()
                 )
                 cfg = sandbox_config.load_config("alpha")
                 self.assertFalse(cfg.flags["net"])
                 self.assertEqual(cfg.rw_paths, [str(shared)])
 
-                (root / "alpha.conf").write_bytes(b"net=off\r")
+                (conf / "alpha.conf").write_bytes(b"net=off\r")
                 cfg = sandbox_config.load_config("alpha")
                 self.assertFalse(cfg.flags["net"])
 
@@ -812,6 +881,53 @@ class ConfigFileTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sandbox_config.save_extra_dirs([Path("/tmp/bad\nfolder=/etc")])
                 self.assertEqual(sandbox_config.load_extra_dirs(), [path])
+
+
+class DefaultsAndProfileTest(unittest.TestCase):
+    def test_detect_profile_presets(self):
+        self.assertEqual(
+            sandbox_config.detect_profile(sandbox_config.default_flags()),
+            sandbox_config.PROFILE_STANDARD,
+        )
+        self.assertEqual(
+            sandbox_config.detect_profile(
+                sandbox_config.flags_for_profile(sandbox_config.PROFILE_STRICT)
+            ),
+            sandbox_config.PROFILE_STRICT,
+        )
+        flags = sandbox_config.default_flags()
+        flags["net"] = False
+        self.assertEqual(
+            sandbox_config.detect_profile(flags), sandbox_config.PROFILE_CUSTOM
+        )
+
+    def test_defaults_round_trip_and_config_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            conf = root / "conf"
+            home.mkdir()
+            conf.mkdir()
+            with (
+                patch.object(sandbox_config, "CONFIG_DIR", conf),
+                patch.object(sandbox_config, "HOME", home),
+                patch.object(sandbox_config, "SANDBOX_ROOT", root / "sandbox"),
+            ):
+                # Hiçbir dosya yokken yerleşik varsayılanlar.
+                cfg = sandbox_config.load_config("alpha")
+                self.assertEqual(cfg.flags, sandbox_config.default_flags())
+
+                defaults = sandbox_config.AppConfig()
+                defaults.flags["net"] = False
+                sandbox_config.save_defaults(defaults)
+                self.assertFalse(sandbox_config.load_defaults().flags["net"])
+                # Uygulamaya özel conf yokken genel varsayılanlar kullanılır.
+                self.assertFalse(sandbox_config.load_config("alpha").flags["net"])
+
+                # Kendi conf'u kaydedilince genel varsayılanlara düşmez.
+                app = sandbox_config.AppConfig()
+                sandbox_config.save_config("alpha", app)
+                self.assertTrue(sandbox_config.load_config("alpha").flags["net"])
 
 
 class ConfigParityTest(CliFixture):
@@ -883,6 +999,7 @@ class ConfigParityTest(CliFixture):
         with (
             patch.object(sandbox_config, "HOME", self.home),
             patch.object(sandbox_config, "CONFIG_DIR", self.base / "conf"),
+            patch.object(sandbox_config, "SANDBOX_ROOT", self.base / "sandbox"),
         ):
             cfg = sandbox_config.load_config("alpha")
         expected = self._python_firejail_args(cfg)
@@ -973,6 +1090,26 @@ class PathRulesTest(unittest.TestCase):
         )
         for value in values:
             self.assertFalse(is_valid_path(value), repr(value))
+
+    def test_rejects_own_state_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            conf = root / "conf"
+            sand = root / "sandbox"
+            for directory in (home, conf, sand):
+                directory.mkdir()
+            (conf / "inner").mkdir()
+            (sand / "other").mkdir()
+            with (
+                patch.object(sandbox_config, "CONFIG_DIR", conf),
+                patch.object(sandbox_config, "SANDBOX_ROOT", sand),
+                patch.object(sandbox_config, "HOME", home),
+            ):
+                self.assertFalse(is_valid_path(str(conf)))
+                self.assertFalse(is_valid_path(str(conf / "inner")))
+                self.assertFalse(is_valid_path(str(sand / "other")))
+                self.assertTrue(is_valid_path(str(root / "shared")))
 
     def test_rejects_symlink_to_home(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,7 +6,7 @@ Arayüz metinleri ve yorumlar Türkçe, tanımlayıcılar İngilizce.
 
 ## Dosyalar
 
-- `appimage` — Python CLI (uzantısız, çalıştırılabilir shebang: `./appimage` veya `python3 appimage`). `~/Applications` ve ek klasörlerdeki AppImage'ları tarar, `~/.local/bin/<slug>` sarmalayıcıları üretir, GNOME `.desktop` kısayollarını günceller/oluşturur. `--no-net`, `--remove`, `--import`, `--add-folder`, `--remove-folder`, `-h` seçenekleri ve isteğe bağlı uygulama seçimleri (yol, dosya adı veya slug). Ürettiği çalışma anı sarmalayıcısı bash'tir.
+- `appimage` — Python CLI (uzantısız, çalıştırılabilir shebang: `./appimage` veya `python3 appimage`). `~/Applications` ve ek klasörlerdeki AppImage'ları tarar, `~/.local/bin/<slug>` sarmalayıcı stub'larını üretir, GNOME `.desktop` kısayollarını günceller/oluşturur. `--no-net`, `--remove`, `--import`, `--add-folder`, `--remove-folder`, `-h` seçenekleri ve isteğe bağlı uygulama seçimleri (yol, dosya adı veya slug). Asıl çalışma anı bash'tir ve `CONFIG_DIR/runtime.sh` olarak tek kopya üretilir; stub'lar yalnızca değişken header'ı + runtime'a `exec`'ten oluşur.
 - `appimage-gui` — GTK4 arayüz (Python, çalıştırılabilir shebang). `appimage` CLI'ını çağırır, uygulamaları listeler, seçilenler için kurulum/kaldırma başlatır, ayar penceresini ve içe aktarma diyalogunu açar.
 - `sandbox_config.py` — paylaşılan `.conf` biçimi, uygulama listesi/taraması, slugify, AppImage/sarmalayıcı tespiti ve ek klasör yapılandırması. Hem GUI hem `appimage` CLI'ı ile ortak sözleşme.
 - `settings_dialog.py` — uygulama başına firejail ayarları penceresi (GTK4).
@@ -31,12 +31,15 @@ Gereksinimler: çalıştırmak için `firejail` zorunlu; ikon çıkarma için `u
 
 ## Değiştirmeden önce bilinmesi gereken ortak kurallar
 
-- **Uygulama başına `.conf` biçimi iki yerde ayrıştırılır**: `appimage` (gömülü sarmalayıcı bash bloğu) ve `sandbox_config.py`. Satır biçimi `key=value`; bayraklar `net|sound|gpu|devices|caps_drop|seccomp` = `on|off`; `path=` yazılabilir, `ropath=` salt okunur yol. Bir tarafı değiştirirsen diğerini de güncelle; `test_appimage.ConfigParityTest` iki tarafın aynı firejail argümanlarını ürettiğini doğrular.
+- **Ayar biçimi iki yerde ayrıştırılır**: `CONFIG_DIR/runtime.sh` (ortak bash runtime) ve `sandbox_config.py`. Satır biçimi `key=value`; bayraklar `net|sound|gpu|devices|caps_drop|seccomp` = `on|off`; `path=` yazılabilir, `ropath=` salt okunur yol. Bir tarafı değiştirirsen diğerini de güncelle; `test_appimage.ConfigParityTest` iki tarafın aynı firejail argümanlarını ürettiğini doğrular.
+- **Genel varsayılanlar**: `CONFIG_DIR/defaults.conf` aynı satır biçimini kullanır (GUI'de header'daki dişli butonla düzenlenir). Runtime, uygulamanın `<slug>.conf`'u yoksa `defaults.conf`'u okur; GUI'de kaydetme uygulamanın kendi conf'unu oluşturur ve o andan sonra genel varsayılanlar bu uygulama için kullanılmaz. Var ama okunamayan conf'da runtime başlatmayı reddeder (fail-closed); firejail yoksa da aynı şekilde reddeder.
+- **Paylaşılamayan yollar**: relatif yollar, `..`, ev dizini veya ebeveyni, ayrıca sandbox'ın kendi verisi (`CONFIG_DIR` ve `SANDBOX_ROOT` altları) `path=`/`ropath=` ile paylaşılamaz. Python (`is_valid_path`) ve bash runtime aynı kuralı uygular.
+- **Profil preset'leri**: GUI'de Standart/Sıkı/Özel seçimi yalnızca bayrakları türetir; conf formatına profil satırı yazılmaz. `detect_profile` bayrak kümesinden profili geri çıkarır.
 - **Ek tarama klasörleri**: `CONFIG_DIR/extra_folders.conf` dosyasında `folder=/mutlak/yol` satırları tutulur. CLI ve GUI aynı `sandbox_config.iter_app_files` taramasını kullanır; içe aktarma mevcut dosyaların üzerine yazmaz.
 - **`slugify` tek kaynak**: `sandbox_config.py`. CLI da aynı kuralı kullanır; eski bash sürümüyle uyum için yalnızca ASCII harfler küçültülür ve `.desktop` sonra `.AppImage` soneki silinir.
-- **Sarmalayıcı imzası `TARGET_APP=`**: sarmalayıcılar bu satırla tanınır (`is_wrapper`). İmzayı değiştirme.
+- **Sarmalayıcı imzası `TARGET_APP=`**: sarmalayıcı stub'ları bu satırla tanınır (`is_wrapper`). İmzayı değiştirme.
 - **AppImage tespiti**: dosyanın 8. baytından itibaren 2 bayt `AI` (`sandbox_config.is_appimage`, CLI ve GUI ortak).
-- **Dizinler ortam değişkeniyle ezilebilir**: `APPS_DIR`, `SANDBOX_ROOT`, `BIN_DIR`, `DESKTOP_DIR`, `ICON_ROOT`, `CONFIG_DIR` (`appimage` CLI altısını; `sandbox_config`/GUI yalnızca `APPS_DIR`, `BIN_DIR`, `CONFIG_DIR` üçlüsünü okur). Varsayılanlar sırasıyla `~/Applications`, `~/.sandboxes`, `~/.local/bin`, `~/.local/share/applications`, `~/.local/share/icons/hicolor`, `~/.config/appimage-sandbox`.
+- **Dizinler ortam değişkeniyle ezilebilir**: `APPS_DIR`, `SANDBOX_ROOT`, `BIN_DIR`, `DESKTOP_DIR`, `ICON_ROOT`, `CONFIG_DIR` (`appimage` CLI altısını; `sandbox_config`/GUI `APPS_DIR`, `BIN_DIR`, `CONFIG_DIR`, `SANDBOX_ROOT` dörtlüsünü okur). Varsayılanlar sırasıyla `~/Applications`, `~/.sandboxes`, `~/.local/bin`, `~/.local/share/applications`, `~/.local/share/icons/hicolor`, `~/.config/appimage-sandbox`.
 
 ## Doğrulama / test
 

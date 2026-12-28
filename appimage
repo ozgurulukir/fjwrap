@@ -15,6 +15,7 @@ from sandbox_config import (
     BIN_DIR,
     CONFIG_DIR,
     canonical_path,
+    defaults_path,
     HOME,
     is_appimage,
     is_valid_folder_path,
@@ -42,9 +43,14 @@ def _configure_streams() -> None:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
 
-# Sarmalayıcının çalışma anı gövdesi. Başlık (TARGET_APP= vb.) ayrıca yazılır.
-WRAPPER_BODY = r"""# Ayarlar her başlatmada $CONF dosyasından okunur (satır: anahtar=değer).
-# Anahtarlar: net, sound, gpu, devices, caps_drop, seccomp (on|off); path=, ropath= (mutlak yol).
+RUNTIME_FILENAME = "runtime.sh"
+
+# Ortak çalışma anı gövdesi; CONFIG_DIR/runtime.sh olarak tek kopya yazılır.
+# Sarmalayıcılar yalnızca değişken header'ı + bu runtime'a exec içeren ince stub'lardır.
+RUNTIME_BODY = r"""# Ortak firejail runtime'ı. Değişkenler sarmalayıcı stub'ı tarafından export edilir:
+# TARGET_APP, SANDBOX_DIR, CONF, DEFAULTS, CONFIG_DIR, SANDBOX_ROOT, DEFAULT_NO_NET.
+# Ayar satırı biçimi: anahtar=değer. Bayraklar: net, sound, gpu, devices,
+# caps_drop, seccomp (on|off); yollar: path= (yazılabilir), ropath= (salt okunur).
 net=on sound=on gpu=on devices=on caps_drop=off seccomp=off
 [ "$DEFAULT_NO_NET" -eq 1 ] && net=off
 rw_paths=() ro_paths=()
@@ -61,7 +67,29 @@ is_home_or_parent_path() {
     [ "$path_real" = / ] || [[ "$HOME_REAL" == "$path_real"/* ]]
 }
 
-if [ -r "$CONF" ]; then
+# Sandbox'ın kendi verisi (.conf/runtime ve diğer app'lerin özel home'ları) paylaşılamaz.
+is_own_state_path() {
+    local path="$1" root path_real root_real
+    path_real="$(cd -- "$path" 2>/dev/null && pwd -P)" || path_real="$path"
+    for root in "$CONFIG_DIR" "$SANDBOX_ROOT"; do
+        root_real="$(cd -- "$root" 2>/dev/null && pwd -P)" || root_real="$root"
+        [ "$path_real" = "$root_real" ] && return 0
+        case "$path_real" in "$root_real"/*) return 0 ;; esac
+    done
+    return 1
+}
+
+# Uygulamaya özel conf yoksa genel varsayılanları oku. Var ama okunamayan conf,
+# sessizce daha geniş yetkilere düşmemek için başlatmayı reddeder.
+SOURCE="$CONF"
+if [ ! -e "$CONF" ]; then
+    SOURCE="$DEFAULTS"
+fi
+if [ -e "$SOURCE" ]; then
+    if [ ! -r "$SOURCE" ]; then
+        echo "Ayar dosyası okunamıyor, uygulama başlatılamadı: $SOURCE" >&2
+        exit 1
+    fi
     while IFS='=' read -r key val || [ -n "$key" ]; do
         val=${val%$'\r'}
         case "$key" in
@@ -77,6 +105,8 @@ if [ -r "$CONF" ]; then
                     echo "Ev dizininin tamamı paylaşılamaz, atlandı: $val" >&2
                 elif [ ! -e "$val" ]; then
                     echo "Yol yok, atlandı: $val" >&2
+                elif is_own_state_path "$val"; then
+                    echo "Sandbox kendi verisi paylaşılamaz, atlandı: $val" >&2
                 elif [ "$key" = path ]; then
                     rw_paths+=("$val")
                 else
@@ -85,7 +115,7 @@ if [ -r "$CONF" ]; then
                 ;;
         esac
     # Bash read NUL baytlarını siler; SOH'a çevirerek kontrol kuralıyla reddederiz.
-    done < <(tr '\000' '\001' <"$CONF")
+    done < <(tr '\000' '\001' <"$SOURCE")
 fi
 
 if [ "${1:-}" = "--no-net" ]; then
@@ -132,6 +162,26 @@ for p in "${rw_paths[@]}"; do
 done
 for p in "${ro_paths[@]}"; do FJ+=(--read-only="$p"); done
 
+# Host'un küçük görünüm/ayar dosyalarını özel home'a kopyala (yalnızca eksiklerse;
+# kullanıcının sandbox içindeki değişiklikleri korunur).
+seed_sandbox_home() {
+    local rel src dst
+    for rel in .config/gtk-3.0 .config/gtk-4.0 .config/fontconfig \
+        .config/kdeglobals .config/qt5ct .config/qt6ct .config/dconf .gtkrc-2.0; do
+        src="$HOME_REAL/$rel"
+        dst="$SANDBOX_DIR/$rel"
+        if [ -e "$src" ] && [ ! -e "$dst" ]; then
+            mkdir -p "$(dirname -- "$dst")" 2>/dev/null || continue
+            cp -a -- "$src" "$dst" 2>/dev/null || true
+        fi
+    done
+}
+seed_sandbox_home
+
+command -v firejail >/dev/null 2>&1 || {
+    echo "firejail bulunamadı, uygulama başlatılamadı." >&2
+    exit 1
+}
 exec firejail "${FJ[@]}" "$TARGET_APP" "$@"
 """
 
@@ -162,6 +212,7 @@ kullanılamaz; yalnızca dosyaları/klasör listesini değiştirir.
 
 Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
 Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (appimage-gui ile düzenlenir)
+Genel varsayılanlar (özel ayarı olmayanlar): {CONFIG_DIR}/defaults.conf
 Ek tarama klasörleri: {CONFIG_DIR}/extra_folders.conf""",
         file=stream,
     )
@@ -246,7 +297,7 @@ def check_environment() -> None:
         print(f"Uygulama klasörü yok: {APPS_DIR}", file=sys.stderr)
         sys.exit(1)
     if not REMOVE:
-        for directory in (SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR):
+        for directory in (SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, CONFIG_DIR):
             directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -295,6 +346,15 @@ def _atomic_write(path: Path, payload: str, mode: int) -> None:
         raise
 
 
+def runtime_path() -> Path:
+    return CONFIG_DIR / RUNTIME_FILENAME
+
+
+def write_runtime() -> None:
+    content = "#!/usr/bin/env bash\nset -euo pipefail\n\n" + RUNTIME_BODY
+    _atomic_write(runtime_path(), content, 0o755)
+
+
 def write_wrapper(wrapper: Path, app: Path, sbox: Path, conf: Path) -> None:
     content = (
         "#!/usr/bin/env bash\n"
@@ -302,8 +362,14 @@ def write_wrapper(wrapper: Path, app: Path, sbox: Path, conf: Path) -> None:
         f"TARGET_APP={shlex.quote(str(app))}\n"
         f"SANDBOX_DIR={shlex.quote(str(sbox))}\n"
         f"CONF={shlex.quote(str(conf))}\n"
-        f"DEFAULT_NO_NET={NO_NET}\n\n"
-        f"{WRAPPER_BODY}"
+        f"DEFAULTS={shlex.quote(str(defaults_path()))}\n"
+        f"CONFIG_DIR={shlex.quote(str(CONFIG_DIR))}\n"
+        f"SANDBOX_ROOT={shlex.quote(str(SANDBOX_ROOT))}\n"
+        f"DEFAULT_NO_NET={NO_NET}\n"
+        f"RUNTIME={shlex.quote(str(runtime_path()))}\n\n"
+        "export TARGET_APP SANDBOX_DIR CONF DEFAULTS CONFIG_DIR SANDBOX_ROOT"
+        " DEFAULT_NO_NET RUNTIME\n"
+        'exec bash "$RUNTIME" "$@"\n'
     )
     _atomic_write(wrapper, content, 0o755)
 
@@ -836,6 +902,10 @@ def main() -> int:
     skipped = 0
     matched_selectors: set[str] = set()
     seen: set[str] = set()
+
+    if not REMOVE:
+        # Ortak runtime tek kopya; sarmalayıcı stub'ları ona exec eder.
+        write_runtime()
 
     for app in iter_appimages():
         if not is_appimage(app):

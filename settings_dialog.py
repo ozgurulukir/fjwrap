@@ -9,7 +9,23 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from sandbox_config import FLAGS, AppConfig, is_valid_path, load_config, save_config  # noqa: E402
+from sandbox_config import (  # noqa: E402
+    FLAGS,
+    PROFILE_CUSTOM,
+    PROFILE_LABELS,
+    PROFILE_STANDARD,
+    PROFILE_STRICT,
+    AppConfig,
+    detect_profile,
+    flags_for_profile,
+    is_valid_path,
+    load_config,
+    load_defaults,
+    save_config,
+    save_defaults,
+)
+
+PROFILE_ORDER = [PROFILE_STANDARD, PROFILE_STRICT, PROFILE_CUSTOM]
 
 FLAG_DESCRIPTIONS: dict[str, str] = {
     "net": "Uygulamanın internete ve yerel ağa erişmesine izin verir.",
@@ -54,7 +70,8 @@ def _classify_paths(rows: list[tuple[str, bool]]) -> PathClassification:
             duplicates,
             (
                 f"Geçersiz yol: {invalid[0]}. Mutlak, '..' içermeyen ve "
-                "ev dizini olmayan bir yol seçin ya da satırı kaldırın."
+                "ev dizini veya sandbox'ın kendi klasörleri olmayan bir yol "
+                "seçin ya da satırı kaldırın."
             ),
         )
     if duplicates:
@@ -96,15 +113,23 @@ def _make_paths_placeholder() -> Gtk.Widget:
 
 
 class SettingsDialog(Gtk.Window):
-    def __init__(self, parent: Gtk.Window, app_name: str, slug: str, on_saved):
-        super().__init__(
-            title=f"Ayarlar — {app_name}", transient_for=parent, modal=True
-        )
-        self.set_default_size(580, 680)
+    def __init__(
+        self,
+        parent: Gtk.Window,
+        app_name: str,
+        slug: str | None,
+        on_saved,
+        defaults: bool = False,
+    ):
+        cfg = load_defaults() if defaults else load_config(slug)
+        title = "Sandbox Varsayılanları" if defaults else f"Ayarlar — {app_name}"
+        super().__init__(title=title, transient_for=parent, modal=True)
+        self.set_default_size(580, 700)
         self.set_size_request(440, 460)
+        self.defaults = defaults
         self.slug = slug
         self.on_saved = on_saved
-        cfg = load_config(slug)
+        self._applying_profile = False
 
         self._build_headerbar(app_name)
         self._install_keyboard_shortcuts()
@@ -129,7 +154,12 @@ class SettingsDialog(Gtk.Window):
         )
         title_lbl = Gtk.Label(label="Ayarlar")
         title_lbl.add_css_class("title")
-        sub_lbl = Gtk.Label(label=app_name, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        subtitle = (
+            "Kendi ayarı olmayan uygulamalar için genel ayarlar"
+            if self.defaults
+            else app_name
+        )
+        sub_lbl = Gtk.Label(label=subtitle, ellipsize=Pango.EllipsizeMode.MIDDLE)
         sub_lbl.add_css_class("subtitle")
         title_box.append(title_lbl)
         title_box.append(sub_lbl)
@@ -158,6 +188,23 @@ class SettingsDialog(Gtk.Window):
 
         flags_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         flags_list.add_css_class("list-card")
+
+        profile_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        profile_lbl = Gtk.Label(label="Profil", xalign=0, hexpand=True)
+        profile_lbl.set_tooltip_text(
+            "Standart/Sıkı preset'i seçer; switch'leri elle değiştirince Özel olur."
+        )
+        self.profile_dropdown = Gtk.DropDown.new_from_model(
+            Gtk.StringList.new([PROFILE_LABELS[p] for p in PROFILE_ORDER])
+        )
+        self.profile_dropdown.set_selected(
+            PROFILE_ORDER.index(detect_profile(cfg.flags))
+        )
+        self.profile_dropdown.connect("notify::selected", self.on_profile_selected)
+        profile_row.append(profile_lbl)
+        profile_row.append(self.profile_dropdown)
+        flags_list.append(profile_row)
+
         self.switches: dict[str, Gtk.Switch] = {}
         for key, (label, _default) in FLAGS.items():
             row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
@@ -173,11 +220,44 @@ class SettingsDialog(Gtk.Window):
                 text_box.append(detail)
             switch = Gtk.Switch(active=cfg.flags[key], valign=Gtk.Align.CENTER)
             switch.update_property([Gtk.AccessibleProperty.LABEL], [label])
+            switch.connect("notify::active", self.on_switch_toggled)
             self.switches[key] = switch
             row.append(text_box)
             row.append(switch)
             flags_list.append(row)
         root.append(flags_list)
+
+    def current_flags(self) -> dict[str, bool]:
+        return {key: sw.get_active() for key, sw in self.switches.items()}
+
+    def _set_profile_selection(self, profile: str) -> None:
+        self._applying_profile = True
+        try:
+            self.profile_dropdown.set_selected(PROFILE_ORDER.index(profile))
+        finally:
+            self._applying_profile = False
+
+    def on_profile_selected(self, _dropdown, _pspec) -> None:
+        if self._applying_profile:
+            return
+        index = self.profile_dropdown.get_selected()
+        if index >= len(PROFILE_ORDER):
+            return
+        profile = PROFILE_ORDER[index]
+        if profile == PROFILE_CUSTOM:
+            return
+        self._applying_profile = True
+        try:
+            flags = flags_for_profile(profile)
+            for key, sw in self.switches.items():
+                sw.set_active(flags[key])
+        finally:
+            self._applying_profile = False
+
+    def on_switch_toggled(self, _switch) -> None:
+        if self._applying_profile:
+            return
+        self._set_profile_selection(detect_profile(self.current_flags()))
 
     def _build_paths_section(self, root: Gtk.Box, cfg: AppConfig) -> None:
         header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -225,8 +305,14 @@ class SettingsDialog(Gtk.Window):
             self.add_path_row(path, read_only=True)
 
     def _build_footer(self, root: Gtk.Box) -> None:
+        hint_text = (
+            "Değişiklikler, kendi ayarı olmayan uygulamaların bir sonraki "
+            "açılışında geçerli olur."
+            if self.defaults
+            else "Değişiklikler uygulamanın bir sonraki açılışında geçerli olur."
+        )
         hint = Gtk.Label(
-            label="Değişiklikler uygulamanın bir sonraki açılışında geçerli olur.",
+            label=hint_text,
             xalign=0,
             wrap=True,
         )
@@ -360,13 +446,17 @@ class SettingsDialog(Gtk.Window):
             self._show_error(result.error)
             return
         cfg = AppConfig()
-        cfg.flags = {key: sw.get_active() for key, sw in self.switches.items()}
+        cfg.flags = self.current_flags()
         cfg.rw_paths = result.rw_paths
         cfg.ro_paths = result.ro_paths
         try:
-            save_config(self.slug, cfg)
+            if self.defaults:
+                save_defaults(cfg)
+            else:
+                save_config(self.slug, cfg)
         except (OSError, ValueError) as err:
             self._show_error(f"Kaydedilemedi: {err}")
             return
-        self.on_saved(self.slug)
+        if self.on_saved is not None:
+            self.on_saved(self.slug)
         self.close()

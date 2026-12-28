@@ -11,7 +11,9 @@ HOME = Path.home()
 APPS_DIR = Path(os.environ.get("APPS_DIR", HOME / "Applications"))
 BIN_DIR = Path(os.environ.get("BIN_DIR", HOME / ".local/bin"))
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", HOME / ".config/appimage-sandbox"))
+SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", HOME / ".sandboxes"))
 EXTRA_DIRS_FILENAME = "extra_folders.conf"
+DEFAULTS_FILENAME = "defaults.conf"
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -35,6 +37,23 @@ def _is_home_or_parent_path(value: str) -> bool:
         return path == home or home.startswith(path + "/")
 
 
+def _resolved(value) -> Path:
+    try:
+        return Path(value).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return Path(os.path.normpath(value))
+
+
+def _is_own_state_path(value: str) -> bool:
+    """Sandbox'ın kendi verisi (.conf/runtime ve diğer app'lerin home'ları) paylaşılamaz."""
+    path = _resolved(value)
+    for root in (CONFIG_DIR, SANDBOX_ROOT):
+        root_real = _resolved(root)
+        if path == root_real or root_real in path.parents:
+            return True
+    return False
+
+
 # anahtar -> (arayüz etiketi, varsayılan). "on" = özellik açık/izinli.
 FLAGS: dict[str, tuple[str, bool]] = {
     "net": ("Ağ erişimine izin ver", True),
@@ -53,6 +72,43 @@ class AppConfig:
     )
     rw_paths: list[str] = field(default_factory=list)
     ro_paths: list[str] = field(default_factory=list)
+
+
+PROFILE_STANDARD = "standard"
+PROFILE_STRICT = "strict"
+PROFILE_CUSTOM = "custom"
+PROFILE_LABELS = {
+    PROFILE_STANDARD: "Standart",
+    PROFILE_STRICT: "Sıkı",
+    PROFILE_CUSTOM: "Özel",
+}
+_STRICT_FLAGS = {
+    "net": False,
+    "sound": False,
+    "gpu": False,
+    "devices": False,
+    "caps_drop": True,
+    "seccomp": True,
+}
+
+
+def default_flags() -> dict[str, bool]:
+    return {k: d for k, (_label, d) in FLAGS.items()}
+
+
+def flags_for_profile(profile: str) -> dict[str, bool]:
+    if profile == PROFILE_STRICT:
+        return dict(_STRICT_FLAGS)
+    return default_flags()
+
+
+def detect_profile(flags: dict[str, bool]) -> str:
+    """Bayrak kümesinin Standart/Sıkı preset'lerinden hangisiyle eşleştiği."""
+    for profile in (PROFILE_STANDARD, PROFILE_STRICT):
+        preset = flags_for_profile(profile)
+        if all(flags.get(key) == value for key, value in preset.items()):
+            return profile
+    return PROFILE_CUSTOM
 
 
 def strip_appimage_suffix(name: str) -> str:
@@ -101,6 +157,10 @@ def is_wrapper(path: Path) -> bool:
 
 def config_path(slug: str) -> Path:
     return CONFIG_DIR / f"{slug}.conf"
+
+
+def defaults_path() -> Path:
+    return CONFIG_DIR / DEFAULTS_FILENAME
 
 
 def extra_dirs_path() -> Path:
@@ -204,29 +264,21 @@ def list_apps() -> list[tuple[str, str, bool]]:
 
 
 def is_valid_path(value: str) -> bool:
-    """Kontrol karakteri, '..' ve HOME kapsamasını reddeden mutlak yol kuralı."""
+    """Kontrol karakteri, '..', HOME ve sandbox'ın kendi verisini reddeden yol kuralı."""
     return (
         value.startswith("/")
         and not _has_forbidden_config_chars(value)
         and "/../" not in value
         and not value.endswith("/..")
         and not _is_home_or_parent_path(value)
+        and not _is_own_state_path(value)
     )
 
 
-def load_config(slug: str) -> AppConfig:
-    cfg = AppConfig()
-    try:
-        with config_path(slug).open(
-            "r", encoding="utf-8", errors="surrogateescape", newline=""
-        ) as handle:
-            text = handle.read()
-        if text.endswith("\r"):
-            text = text[:-1]
-        lines = text.replace("\r\n", "\n").split("\n")
-    except (OSError, UnicodeError):
-        return cfg
-    for line in lines:
+def _parse_into(cfg: AppConfig, text: str) -> None:
+    if text.endswith("\r"):
+        text = text[:-1]
+    for line in text.replace("\r\n", "\n").split("\n"):
         key, _, val = line.partition("=")
         if key in FLAGS and val in ("on", "off"):
             cfg.flags[key] = val == "on"
@@ -234,7 +286,42 @@ def load_config(slug: str) -> AppConfig:
             cfg.rw_paths.append(val)
         elif key == "ropath" and is_valid_path(val):
             cfg.ro_paths.append(val)
+
+
+def _load(path: Path) -> AppConfig | None:
+    """Config dosyasını oku; dosya yoksa ya da okunamıyorsa None döndür."""
+    try:
+        with path.open(
+            "r", encoding="utf-8", errors="surrogateescape", newline=""
+        ) as handle:
+            text = handle.read()
+    except (OSError, UnicodeError):
+        return None
+    cfg = AppConfig()
+    _parse_into(cfg, text)
     return cfg
+
+
+def load_config(slug: str) -> AppConfig:
+    """Uygulamanın .conf'u; yoksa genel defaults.conf, o da yoksa yerleşik varsayılanlar.
+
+    GUI, kaydetmeyle uygulamanın kendi .conf'unu oluşturur; o andan itibaren
+    genel varsayılanlar bu uygulama için kullanılmaz.
+    """
+    path = config_path(slug)
+    cfg = _load(path)
+    if cfg is not None:
+        return cfg
+    if path.exists():
+        # Var ama okunamıyor: GUI'nin düzenleyebilmesi için yerleşik varsayılanlar.
+        return AppConfig()
+    defaults = _load(defaults_path())
+    return defaults if defaults is not None else AppConfig()
+
+
+def load_defaults() -> AppConfig:
+    defaults = _load(defaults_path())
+    return defaults if defaults is not None else AppConfig()
 
 
 def _write_lines(path: Path, lines: list[str], prefix: str) -> None:
@@ -251,13 +338,21 @@ def _write_lines(path: Path, lines: list[str], prefix: str) -> None:
         raise
 
 
-def save_config(slug: str, cfg: AppConfig) -> None:
-    if not slug:
-        raise ValueError("Cannot save settings because the app name is empty.")
+def _save(path: Path, cfg: AppConfig) -> None:
     lines = [f"{k}={'on' if cfg.flags[k] else 'off'}" for k in FLAGS]
     lines += [f"path={p}" for p in dict.fromkeys(cfg.rw_paths) if is_valid_path(p)]
     lines += [f"ropath={p}" for p in dict.fromkeys(cfg.ro_paths) if is_valid_path(p)]
-    _write_lines(config_path(slug), lines, f"{slug}.")
+    _write_lines(path, lines, f"{path.stem}.")
+
+
+def save_config(slug: str, cfg: AppConfig) -> None:
+    if not slug:
+        raise ValueError("Cannot save settings because the app name is empty.")
+    _save(config_path(slug), cfg)
+
+
+def save_defaults(cfg: AppConfig) -> None:
+    _save(defaults_path(), cfg)
 
 
 def save_extra_dirs(directories: list[Path]) -> None:
