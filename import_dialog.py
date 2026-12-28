@@ -1,4 +1,4 @@
-"""AppImage dosyası içe aktarma ve ek tarama klasörü penceresi."""
+"""Uygulama dosyası içe aktarma ve ek tarama klasörü penceresi."""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -69,7 +69,7 @@ class ImportDialog(Gtk.Window):
         )
         title = Gtk.Label(label="İçe aktarma ve klasörler")
         title.add_css_class("title")
-        subtitle = Gtk.Label(label="AppImage dosyaları ve ek tarama klasörleri")
+        subtitle = Gtk.Label(label="Uygulama dosyaları ve ek tarama klasörleri")
         subtitle.add_css_class("subtitle")
         title_box.append(title)
         title_box.append(subtitle)
@@ -77,13 +77,13 @@ class ImportDialog(Gtk.Window):
         self.set_titlebar(header)
 
     def _build_file_section(self, root: Gtk.Box) -> None:
-        heading = Gtk.Label(label="AppImage dosyaları", xalign=0)
+        heading = Gtk.Label(label="AppImage ve çalıştırılabilir dosyalar", xalign=0)
         heading.add_css_class("section-title")
         root.append(heading)
         hint = Gtk.Label(
             label=(
-                f"Seçilen dosyalar {APPS_DIR} altına kopyalanır; "
-                "mevcut dosyalar üzerine yazılmaz."
+                f"Seçilen AppImage veya çalıştırılabilir dosyalar {APPS_DIR} "
+                "altına kopyalanır; mevcut dosyalar üzerine yazılmaz."
             ),
             xalign=0,
             wrap=True,
@@ -92,8 +92,10 @@ class ImportDialog(Gtk.Window):
         root.append(hint)
 
         row = Gtk.Box(spacing=8)
-        choose = Gtk.Button(label="AppImage seç…")
-        choose.set_tooltip_text("Bir veya birden fazla AppImage dosyası seçin")
+        choose = Gtk.Button(label="Uygulama seç…")
+        choose.set_tooltip_text(
+            "Bir veya birden fazla AppImage veya çalıştırılabilir dosya seçin"
+        )
         choose.connect("clicked", self.on_choose_files)
         row.append(choose)
         self.file_label = Gtk.Label(
@@ -170,7 +172,7 @@ class ImportDialog(Gtk.Window):
         self.add_controller(controller)
 
     def on_choose_files(self, _button: Gtk.Button) -> None:
-        dialog = Gtk.FileDialog(title="AppImage dosyası seçin")
+        dialog = Gtk.FileDialog(title="Uygulama dosyası seçin")
 
         def done(dlg: Gtk.FileDialog, result) -> None:
             try:

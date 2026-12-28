@@ -1,4 +1,4 @@
-"""Uygulama başına firejail ayarları ve AppImage listesi (appimage scriptiyle ortak biçim)."""
+"""Uygulama taraması, firejail ayarları ve sarmalayıcı sözleşmesi."""
 
 import os
 import re
@@ -143,6 +143,22 @@ def is_appimage(path: Path) -> bool:
         return False
 
 
+def is_wrappable(path: Path) -> bool:
+    """AppImage, çalıştırılabilir dosya veya ELF/shebang uygulaması mı?"""
+    if is_appimage(path):
+        return True
+    try:
+        if not path.is_file():
+            return False
+        if path.stat().st_mode & 0o111:
+            return True
+        with path.open("rb") as handle:
+            header = handle.read(4)
+        return header == b"\x7fELF" or header.startswith(b"#!")
+    except OSError:
+        return False
+
+
 def is_wrapper(path: Path) -> bool:
     """appimage scriptinin ürettiği sarmalayıcı mı (ilk 4 KB'da TARGET_APP= imzası)?"""
     if not path.is_file():
@@ -257,7 +273,7 @@ def list_apps() -> list[tuple[str, str, bool]]:
     for p in iter_app_files():
         slug = slugify(p.name)
         # "." / ".." yol bileşeni olarak tehlikeli; boş slug kullanılamaz.
-        if not slug or slug in (".", "..") or slug in apps or not is_appimage(p):
+        if not slug or slug in (".", "..") or slug in apps or not is_wrappable(p):
             continue
         apps[slug] = (p.name, slug, is_wrapper(BIN_DIR / slug))
     return list(apps.values())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Her AppImage için firejail sarmalayıcısı üretir ve GNOME kısayollarını ona yönlendirir."""
+"""Kaynak klasörlerdeki uygulamalar için firejail sarmalayıcıları üretir."""
 
 import os
 import re
@@ -19,6 +19,7 @@ from sandbox_config import (
     HOME,
     is_appimage,
     is_valid_folder_path,
+    is_wrappable,
     is_wrapper,
     iter_app_files,
     load_extra_dirs,
@@ -48,7 +49,8 @@ RUNTIME_FILENAME = "runtime.sh"
 # Ortak çalışma anı gövdesi; CONFIG_DIR/runtime.sh olarak tek kopya yazılır.
 # Sarmalayıcılar yalnızca değişken header'ı + bu runtime'a exec içeren ince stub'lardır.
 RUNTIME_BODY = r"""# Ortak firejail runtime'ı. Değişkenler sarmalayıcı stub'ı tarafından export edilir:
-# TARGET_APP, SANDBOX_DIR, CONF, DEFAULTS, CONFIG_DIR, SANDBOX_ROOT, DEFAULT_NO_NET.
+# TARGET_APP, APP_TYPE, SANDBOX_DIR, CONF, DEFAULTS, CONFIG_DIR, SANDBOX_ROOT,
+# DEFAULT_NO_NET. APP_TYPE: appimage veya binary.
 # Ayar satırı biçimi: anahtar=değer. Bayraklar: net, sound, gpu, devices,
 # caps_drop, seccomp (on|off); yollar: path= (yazılabilir), ropath= (salt okunur).
 net=on sound=on gpu=on devices=on caps_drop=off seccomp=off
@@ -125,7 +127,10 @@ fi
 
 mkdir -p "$SANDBOX_DIR"
 
-FJ=(--appimage --noprofile --private-tmp)
+FJ=(--noprofile --private-tmp)
+if [ "${APP_TYPE:-appimage}" = appimage ]; then
+    FJ=(--appimage "${FJ[@]}")
+fi
 [ "$net" = off ] && FJ+=(--net=none)
 [ "$sound" = off ] && FJ+=(--nosound)
 [ "$gpu" = off ] && FJ+=(--no3d)
@@ -195,11 +200,12 @@ def usage(stream=sys.stdout) -> None:
        {prog} --remove-folder KLASÖR [...]
 
   --no-net   Üretilen sarmalayıcılar varsayılan olarak ağ erişimini kapatır
-  --remove   Sarmalayıcıları siler, kısayolları doğrudan AppImage'e geri çevirir
+  --remove   Sarmalayıcıları siler, kısayolları kaynak dosyaya geri çevirir
              (sandbox verisi ~/.sandboxes altında korunur; UYGULAMA verilirse
              yalnızca seçilenler işlenir)
-  --import   AppImage dosyasını APPS_DIR altına kopyalar; mevcut dosyaları
-             üzerine yazmaz. Birden fazla dosya için seçeneği tekrarlayın.
+  --import   AppImage veya çalıştırılabilir dosyayı APPS_DIR altına kopyalar;
+             mevcut dosyaları üzerine yazmaz. Birden fazla dosya için seçeneği
+             tekrarlayın.
   --add-folder
              APPS_DIR ile birlikte taranacak ek klasör ekler.
   --remove-folder
@@ -301,8 +307,8 @@ def check_environment() -> None:
             directory.mkdir(parents=True, exist_ok=True)
 
 
-def iter_appimages() -> list[Path]:
-    """Varsayılan ve ek klasörlerdeki dosyaları sıralı döndürür."""
+def iter_apps() -> list[Path]:
+    """Varsayılan ve ek klasörlerdeki sarmalanabilir dosyaları sıralı döndürür."""
 
     def report(path: Path, err: OSError) -> None:
         print(f"Klasör/dosya okunamadı: {path} ({err})", file=sys.stderr)
@@ -356,10 +362,12 @@ def write_runtime() -> None:
 
 
 def write_wrapper(wrapper: Path, app: Path, sbox: Path, conf: Path) -> None:
+    app_type = "appimage" if is_appimage(app) else "binary"
     content = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n\n"
         f"TARGET_APP={shlex.quote(str(app))}\n"
+        f"APP_TYPE={shlex.quote(app_type)}\n"
         f"SANDBOX_DIR={shlex.quote(str(sbox))}\n"
         f"CONF={shlex.quote(str(conf))}\n"
         f"DEFAULTS={shlex.quote(str(defaults_path()))}\n"
@@ -367,8 +375,8 @@ def write_wrapper(wrapper: Path, app: Path, sbox: Path, conf: Path) -> None:
         f"SANDBOX_ROOT={shlex.quote(str(SANDBOX_ROOT))}\n"
         f"DEFAULT_NO_NET={NO_NET}\n"
         f"RUNTIME={shlex.quote(str(runtime_path()))}\n\n"
-        "export TARGET_APP SANDBOX_DIR CONF DEFAULTS CONFIG_DIR SANDBOX_ROOT"
-        " DEFAULT_NO_NET RUNTIME\n"
+        "export TARGET_APP APP_TYPE SANDBOX_DIR CONF DEFAULTS CONFIG_DIR"
+        " SANDBOX_ROOT DEFAULT_NO_NET RUNTIME\n"
         'exec bash "$RUNTIME" "$@"\n'
     )
     _atomic_write(wrapper, content, 0o755)
@@ -417,13 +425,15 @@ def _squashfs_offset(app: Path) -> int | None:
 
 
 def extract_icon(app: Path, slug: str) -> str:
-    """AppImage'i çalıştırmadan ikon çıkarır; başarılıysa ikon adını döndürür."""
+    """AppImage'ten ikon çıkarır; normal binary'lerde mevcut ikonu kullanır."""
     if shutil.which("unsquashfs") is None or shutil.which("readelf") is None:
         return ""
     png = ICON_ROOT / "256x256/apps" / f"{slug}.png"
     svg = ICON_ROOT / "scalable/apps" / f"{slug}.svg"
     if png.is_file() or svg.is_file():
         return slug
+    if not is_appimage(app):
+        return ""
 
     offset = _squashfs_offset(app)
     if offset is None:
@@ -685,9 +695,9 @@ def sync_gnome_desktop(
     app: Path,
 ) -> None:
     matched = False
-    # Mevcut kısayollar için de ikon çıkar: AppImageKit'in oluşturduğu
-    # dosyalarda Icon= genellikle hicolor temasında karşılığı olmayan
-    # bir ad gösterir. Kaldırma modunda ikon çıkarılmaz.
+    # AppImageKit'in oluşturduğu dosyalarda Icon= genellikle hicolor
+    # temasında karşılığı olmayan bir ad gösterir; ikonu yeniden çözümle.
+    # Normal binary'lerde yalnızca zaten var olan ikon kullanılır.
     icon_name = "" if REMOVE else extract_icon(app, slug)
     for desktop_file in sorted(DESKTOP_DIR.glob("*.desktop")):
         if not desktop_file.is_file():
@@ -754,7 +764,7 @@ def _same_file(first: Path, second: Path) -> bool:
         return False
 
 
-def _copy_appimage(source: Path, destination: Path) -> None:
+def _copy_app(source: Path, destination: Path) -> None:
     created = False
     try:
         with source.open("rb") as src:
@@ -772,7 +782,7 @@ def _copy_appimage(source: Path, destination: Path) -> None:
         raise
 
 
-def import_appimages(values: list[str]) -> int:
+def import_apps(values: list[str]) -> int:
     imported = 0
     skipped = 0
     failed = False
@@ -784,8 +794,11 @@ def import_appimages(values: list[str]) -> int:
             failed = True
             skipped += 1
             continue
-        if not source.is_file() or not is_appimage(source):
-            print(f"Geçerli AppImage dosyası değil: {source}", file=sys.stderr)
+        if not source.is_file() or not is_wrappable(source):
+            print(
+                f"Geçerli uygulama dosyası değil (AppImage veya çalıştırılabilir dosya): {source}",
+                file=sys.stderr,
+            )
             failed = True
             skipped += 1
             continue
@@ -803,7 +816,7 @@ def import_appimages(values: list[str]) -> int:
                 failed = True
                 skipped += 1
                 continue
-            _copy_appimage(source, destination)
+            _copy_app(source, destination)
         except FileExistsError:
             print(
                 f"Hedef dosya zaten var; üzerine yazılmadı: {destination}",
@@ -817,7 +830,7 @@ def import_appimages(values: list[str]) -> int:
             failed = True
             skipped += 1
             continue
-        print(f"AppImage içe aktarıldı: {destination}")
+        print(f"Uygulama içe aktarıldı: {destination}")
         imported += 1
     print(f"İçe aktarılan uygulama: {imported} (atlanan: {skipped})")
     return 1 if failed else 0
@@ -892,7 +905,7 @@ def main() -> int:
     selectors = parse_args()
     check_environment()
     if ACTION == "import":
-        return import_appimages(ACTION_VALUES)
+        return import_apps(ACTION_VALUES)
     if ACTION == "add-folder":
         return add_folders(ACTION_VALUES)
     if ACTION == "remove-folder":
@@ -907,8 +920,8 @@ def main() -> int:
         # Ortak runtime tek kopya; sarmalayıcı stub'ları ona exec eder.
         write_runtime()
 
-    for app in iter_appimages():
-        if not is_appimage(app):
+    for app in iter_apps():
+        if not is_wrappable(app):
             continue
         base = app.name
         slug = slugify(base)

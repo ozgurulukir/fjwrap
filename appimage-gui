@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AppImage sarmalayıcı yöneticisi: ./appimage scriptini çalıştıran GTK4 arayüzü."""
+"""Kaynak klasörlerdeki uygulamalar için GTK4 sandbox yöneticisi."""
 
 import subprocess
 import sys
@@ -163,7 +163,7 @@ def _make_empty_placeholder(icon_name: str, title: str, detail: str) -> Gtk.Widg
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="AppImage Yöneticisi")
+        super().__init__(application=app, title="Sandbox Yöneticisi")
         self.set_default_size(680, 660)
         self.set_size_request(520, 460)
         self._apps: list[tuple[str, str, bool]] = []
@@ -196,7 +196,7 @@ class Window(Gtk.ApplicationWindow):
             valign=Gtk.Align.CENTER,
             spacing=0,
         )
-        title_lbl = Gtk.Label(label="AppImage Yöneticisi")
+        title_lbl = Gtk.Label(label="Sandbox Yöneticisi")
         title_lbl.add_css_class("title")
         self.subtitle_lbl = Gtk.Label(label="")
         self.subtitle_lbl.add_css_class("subtitle")
@@ -277,7 +277,7 @@ class Window(Gtk.ApplicationWindow):
 
         self._empty_placeholder = _make_empty_placeholder(
             "folder-symbolic",
-            "AppImage bulunamadı",
+            "Uygulama bulunamadı",
             f"Uygulamalarınızı {APPS_DIR} klasörüne ekleyip yenileyin.",
         )
         self._no_match_placeholder = _make_empty_placeholder(
@@ -452,7 +452,7 @@ class Window(Gtk.ApplicationWindow):
             if query:
                 summary += f" · {len(visible)} eşleşme"
         self.subtitle_lbl.set_text(summary)
-        self.set_title(f"AppImage Yöneticisi — {summary}")
+        self.set_title(f"Sandbox Yöneticisi — {summary}")
         self._update_sensitivity()
 
     def _wrapped_count(self) -> int:
@@ -699,7 +699,7 @@ class Window(Gtk.ApplicationWindow):
             return
         dialog = Gtk.AlertDialog(
             message=f"Seçilen {len(slugs)} sarmalayıcı kaldırılsın mı?",
-            detail="Kısayollar doğrudan AppImage'e döner. Sandbox verisi korunur.",
+            detail="Kısayollar doğrudan kaynak dosyaya döner. Sandbox verisi korunur.",
             buttons=["İptal", "Kaldır"],
             cancel_button=0,
             default_button=0,

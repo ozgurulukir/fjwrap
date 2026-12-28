@@ -54,6 +54,13 @@ class CliFixture(unittest.TestCase):
         path.write_bytes(b"\x7fELF\x02\x01\x01\x00AI" + b"\x00" * 64)
         return path
 
+    def make_binary(self, name: str, subdir: str = "") -> Path:
+        path = self.base / "apps" / subdir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
     def seed_icon(self, slug: str) -> None:
         icon = self.base / "icons/256x256/apps" / f"{slug}.png"
         icon.parent.mkdir(parents=True, exist_ok=True)
@@ -104,6 +111,39 @@ class AppImageCliTest(CliFixture):
         self.assertIn("--appimage", argv)
         self.assertIn(str(app), argv)
         self.assertIn(f"--private={self.base}/sandbox/alpha", argv)
+
+    def test_install_executable_binary_without_appimage_flag(self):
+        app = self.make_binary("Tool")
+        self.assertEqual(self.run_cli().returncode, 0)
+
+        wrapper = self.base / "bin/tool"
+        self.assertTrue(wrapper.is_file())
+        self.assertIn("APP_TYPE=binary", wrapper.read_text())
+        (self.base / "conf/tool.conf").write_text("net=off\n")
+
+        argv, run = self.run_wrapper("tool")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("--appimage", argv)
+        self.assertIn("--net=none", argv)
+        self.assertIn(str(app), argv)
+        self.assertIn(f"--private={self.base}/sandbox/tool", argv)
+        self.assertIn(
+            f'Exec="{wrapper}" %U',
+            (self.base / "desktop/tool.desktop").read_text(),
+        )
+
+    def test_install_non_executable_elf_binary(self):
+        app = self.base / "apps/DownloadedTool"
+        app.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(app.stat().st_mode & 0o111)
+        wrapper = self.base / "bin/downloadedtool"
+        self.assertTrue(wrapper.is_file())
+        argv, run = self.run_wrapper("downloadedtool")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("--appimage", argv)
 
     def test_sync_updates_only_related_desktop_entries(self):
         self.make_app("Alpha.AppImage")
@@ -558,6 +598,19 @@ class AppImageCliTest(CliFixture):
         self.assertFalse((self.base / "bin/external").exists())
         self.assertFalse((self.base / "desktop/external.desktop").exists())
 
+    def test_import_copies_executable_binary(self):
+        source = self.base / "incoming/Tool"
+        source.parent.mkdir()
+        source.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        source.chmod(0o755)
+
+        proc = self.run_cli("--import", str(source))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        destination = self.base / "apps/Tool"
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        self.assertTrue(destination.stat().st_mode & 0o111)
+        self.assertFalse((self.base / "bin/tool").exists())
+
     def test_import_creates_missing_apps_dir(self):
         shutil.rmtree(self.base / "apps")
         source = self.base / "incoming/New.AppImage"
@@ -766,6 +819,26 @@ class ListAppsTest(unittest.TestCase):
             self.assertEqual(
                 [name for name, _slug, _wrapped in listed], ["video.appimage"]
             )
+
+    def test_executable_binary_is_included_and_plain_file_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apps = root / "apps"
+            apps.mkdir()
+            binary = apps / "Tool"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+            plain = apps / "README"
+            plain.write_text("not an application\n", encoding="utf-8")
+            with (
+                patch.object(sandbox_config, "APPS_DIR", apps),
+                patch.object(sandbox_config, "BIN_DIR", root / "bin"),
+                patch.object(sandbox_config, "CONFIG_DIR", root / "conf"),
+            ):
+                self.assertTrue(sandbox_config.is_wrappable(binary))
+                self.assertFalse(sandbox_config.is_wrappable(plain))
+                listed = sandbox_config.list_apps()
+            self.assertEqual([name for name, _slug, _wrapped in listed], ["Tool"])
 
     def test_extra_folders_are_included(self):
         with tempfile.TemporaryDirectory() as tmp:
