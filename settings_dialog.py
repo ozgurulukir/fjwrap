@@ -194,8 +194,8 @@ class SettingsDialog(Gtk.Window):
         profile_lbl.set_tooltip_text(
             "Standart/Sıkı preset'i seçer; switch'leri elle değiştirince Özel olur."
         )
-        self.profile_dropdown = Gtk.DropDown.new_from_model(
-            Gtk.StringList.new([PROFILE_LABELS[p] for p in PROFILE_ORDER])
+        self.profile_dropdown = Gtk.DropDown(
+            model=Gtk.StringList.new([PROFILE_LABELS[p] for p in PROFILE_ORDER])
         )
         self.profile_dropdown.set_selected(
             PROFILE_ORDER.index(detect_profile(cfg.flags))

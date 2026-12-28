@@ -74,6 +74,17 @@ class GuiHelpersTest(unittest.TestCase):
 
 
 class SettingsDialogLogicTest(GuiFixture):
+    def test_defaults_dialog_constructs_profile_dropdown(self):
+        with patch.object(
+            settings_dialog, "load_defaults", return_value=sandbox_config.AppConfig()
+        ):
+            dialog = settings_dialog.SettingsDialog(
+                None, "Genel", None, None, defaults=True
+            )
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.profile_dropdown.get_selected(), 0)
+        self.assertEqual(dialog.profile_dropdown.get_model().get_n_items(), 3)
+
     def test_classify_paths_splits_rw_and_ro(self):
         with patch.object(sandbox_config, "HOME", self.home):
             result = settings_dialog._classify_paths(
