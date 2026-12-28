@@ -9,9 +9,9 @@ AppImage ve genel uygulama dosyaları için firejail sandbox sarmalayıcı yöne
 - Taranan dosyalar: AppImage'ler, çalıştırma izni olan düzenli dosyalar ve
   izinsiz olsa bile ELF veya `#!` başlığı taşıyan uygulama dosyaları.
   Diğer dosyalar listelenmez veya sarmalanmaz.
-- Her uygulama için `~/.local/bin/<slug>` içinde ince bir sarmalayıcı ve GNOME
-  `.desktop` kısayolu üretilir. Ortak çalışma mantığı `CONFIG_DIR/runtime.sh`
-  içinde tek kopyada tutulur.
+- Her uygulama için `~/.local/bin/<slug>` içinde ince bir Python sarmalayıcı ve
+  GNOME `.desktop` kısayolu üretilir. Ortak çalışma mantığı
+  `src/fjwrap/runtime.py` içinde tek kopyada tutulur.
 - Ayarlar uygulama başına `<slug>.conf` dosyasında tutulur. Uygulamanın kendi
   ayarı yoksa `defaults.conf` kullanılır. GUI'de **Standart**, **Sıkı** veya
   **Özel** profil seçilebilir; genel varsayılanlar da aynı pencereden düzenlenir.
@@ -26,25 +26,35 @@ Varsayılan config dizini `~/.config/fjwrap-sandbox`dır. Yeni dizin yoksa ve es
 
 ## Hızlı başlangıç
 
+Geliştirme ve CI için [uv](https://docs.astral.sh/uv/) kullanılır; çalışma
+zamanında ek Python bağımlılığı yoktur.
+
 ```bash
-./fjwrap                 # kaynak klasörleri tarar, sarmalayıcıları kurar
-./fjwrap-gui             # GTK4 arayüzü
+uv sync
+uv run fjwrap                 # kaynak klasörleri tarar, sarmalayıcıları kurar
+uv run fjwrap-gui             # GTK4 arayüzü
 ```
 
-`firejail` zorunludur. GUI için GTK4 + PyGObject gerekir. İndirdiğin binary'nin
-izni yoksa CLI, ELF/shebang dosyalarını tanıyarak çalıştırma izni ekler; diğer
-çıkarılabilir dosyalar için `chmod +x /yol/dosya` yeterlidir.
+Kaynak klasörden doğrudan `./fjwrap` ve `./fjwrap-gui` başlatıcıları da
+kullanılabilir. `firejail` zorunludur. GUI için GTK4 + PyGObject gerekir.
+İndirdiğin binary'nin izni yoksa CLI, ELF/shebang dosyalarını tanıyarak
+çalıştırma izni ekler; diğer çıkarılabilir dosyalar için `chmod +x /yol/dosya`
+yeterlidir.
+
+> **Migration:** `runtime.sh` ve Bash sarmalayıcı stub'ları artık üretilmez.
+> Mevcut Bash stub'larını kullanmadan önce `uv run fjwrap` ile sarmalayıcıları
+> yeniden üret.
 
 ## Komutlar
 
 | Komut | İşlev |
 | --- | --- |
-| `./fjwrap` | Sarmalayıcıları kur/güncelle |
-| `./fjwrap --no-net` | Varsayılan olarak ağ erişimini kapat |
-| `./fjwrap --remove` | Sarmalayıcıları sil; kısayolları kaynak dosyaya döndür |
-| `./fjwrap --import /yol/Uygulama` | AppImage veya sarmalanabilir dosyayı `APPS_DIR` altına kopyala |
-| `./fjwrap --add-folder /yol/Klasor` | Ek tarama klasörü ekle |
-| `./fjwrap --remove-folder /yol/Klasor` | Ek tarama klasörünü kaldır |
+| `uv run fjwrap` | Sarmalayıcıları kur/güncelle |
+| `uv run fjwrap --no-net` | Varsayılan olarak ağ erişimini kapat |
+| `uv run fjwrap --remove` | Sarmalayıcıları sil; kısayolları kaynak dosyaya döndür |
+| `uv run fjwrap --import /yol/Uygulama` | AppImage veya sarmalanabilir dosyayı `APPS_DIR` altına kopyala |
+| `uv run fjwrap --add-folder /yol/Klasor` | Ek tarama klasörü ekle |
+| `uv run fjwrap --remove-folder /yol/Klasor` | Ek tarama klasörünü kaldır |
 
 İçe aktarma mevcut dosyaların üzerine yazmaz. `--remove`, sandbox verisini
 `SANDBOX_ROOT` altında korur.
@@ -63,9 +73,22 @@ Ortam değişkenleriyle dizinleri değiştirebilirsin: `APPS_DIR`, `SANDBOX_ROOT
 ## Test
 
 ```bash
-python3 -m unittest discover -v
-ruff check . && ruff format --check .
+uv run python -m unittest discover -v
+uv run ruff check --isolated .
+uv run ruff format --check .
+```
+
+GUI testleri için sistem Python'unun PyGObject paketine erişmesi gerekir. Taze
+ortamda şu komutları kullan:
+
+```bash
+uv venv --python /usr/bin/python3 --system-site-packages
+uv sync
 ```
 
 CLI'ı gerçek dizinlerde deneme; tüm writable dizinleri geçici bir yere yönlendir.
 Agent çalışma kuralları için [AGENTS.md](AGENTS.md) dosyasına bak.
+
+## Lisans
+
+GPL-3.0; ayrıntılar için [LICENSE](LICENSE) dosyasına bak.

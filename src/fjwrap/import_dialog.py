@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from sandbox_config import (  # noqa: E402
+from .config import (  # noqa: E402
     APPS_DIR,
     canonical_path,
     is_valid_folder_path,

@@ -1,0 +1,1 @@
+"""fjwrap test paketi."""

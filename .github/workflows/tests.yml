@@ -9,16 +9,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Bağımlılıklar
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi gir1.2-gtk-4.0 python3-pip xvfb xauth
-          python3 -m pip install --break-system-packages --quiet "ruff==0.15.16"
+          sudo apt-get install -y python3 python3-gi gir1.2-gtk-4.0 xvfb xauth
+      - name: Python ortamı
+        run: |
+          uv venv --python /usr/bin/python3 --system-site-packages
+          uv sync --frozen
       - name: Lint, biçim ve derleme
         run: |
-          ruff --version
-          ruff check --isolated .
-          ruff format --check .
-          python3 -m py_compile fjwrap fjwrap-gui *.py
+          uv run ruff --version
+          uv run ruff check --isolated .
+          uv run ruff format --check .
+          uv run python -m py_compile fjwrap fjwrap-gui src/fjwrap/*.py tests/*.py
       - name: Testler
-        run: xvfb-run -a python3 -m unittest discover -v
+        run: xvfb-run -a uv run python -m unittest discover -v

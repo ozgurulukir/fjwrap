@@ -11,7 +11,7 @@ https://github.com/ozgurulukir/fjwrap/security/advisories/new
 ## Kapsam
 
 - `fjwrap` CLI ve `fjwrap-gui` GTK arayüzü
-- Üretilen firejail sarmalayıcıları ve `CONFIG_DIR/runtime.sh`
+- Üretilen Python firejail sarmalayıcıları ve `src/fjwrap/runtime.py`
 - `.conf` parsing ile `path=` / `ropath=` yetkilendirmeleri
 - AppImage ve binary çalıştırma, ikon çıkarma ve GNOME `.desktop` üretimi
 

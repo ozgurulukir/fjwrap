@@ -1,11 +1,13 @@
 """GTK arayüzü ve diyaloglarının ekransız (headless) mantık testleri."""
 
-import importlib.util
+import sys
 import tempfile
 import unittest
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
 try:
     import gi
@@ -15,16 +17,11 @@ try:
 except (ImportError, ValueError) as err:
     raise unittest.SkipTest(f"GTK4/PyGObject gerekli: {err}") from err
 
-import import_dialog
-import sandbox_config
-import settings_dialog
-from sandbox_config import FLAGS
-
-ROOT = Path(__file__).resolve().parent
-_loader = SourceFileLoader("fjwrap_gui", str(ROOT / "fjwrap-gui"))
-_spec = importlib.util.spec_from_loader(_loader.name, _loader)
-gui = importlib.util.module_from_spec(_spec)
-_loader.exec_module(gui)
+import fjwrap.config as sandbox_config  # noqa: E402
+import fjwrap.gui as gui  # noqa: E402
+import fjwrap.import_dialog as import_dialog  # noqa: E402
+import fjwrap.settings_dialog as settings_dialog  # noqa: E402
+from fjwrap.config import FLAGS  # noqa: E402
 
 
 class GuiFixture(unittest.TestCase):

@@ -9,10 +9,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import sandbox_config
-from sandbox_config import HOME, is_valid_path, slugify
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
-SCRIPT = Path(__file__).resolve().parent / "fjwrap"
+import fjwrap.config as sandbox_config  # noqa: E402
+from fjwrap.config import HOME, is_valid_path, slugify  # noqa: E402
+
+SCRIPT = ROOT / "fjwrap"
 
 
 class CliFixture(unittest.TestCase):
@@ -26,9 +29,14 @@ class CliFixture(unittest.TestCase):
         self.fakebin.mkdir()
         firejail = self.fakebin / "firejail"
         firejail.write_text(
-            "#!/usr/bin/env bash\n"
-            'printf "%s\\n" "$@" > "$FIREJAIL_LOG"\n'
-            'printf "HOME=%s\\n" "$HOME" >> "$FIREJAIL_LOG"\n'
+            """#!/usr/bin/env python3
+import os
+import sys
+
+with open(os.environ["FIREJAIL_LOG"], "w", encoding="utf-8", errors="surrogateescape") as log:
+    log.write("\\n".join(sys.argv[1:]) + "\\n")
+    log.write("HOME=" + os.environ.get("HOME", "") + "\\n")
+"""
         )
         firejail.chmod(0o755)
 
@@ -78,7 +86,7 @@ class CliFixture(unittest.TestCase):
         log = self.base / "firejail.log"
         log.unlink(missing_ok=True)
         proc = subprocess.run(
-            ["bash", str(self.base / "bin" / slug), *args],
+            [str(self.base / "bin" / slug), *args],
             capture_output=True,
             text=True,
             env=self.env,
@@ -118,7 +126,7 @@ class FjwrapCliTest(CliFixture):
 
         wrapper = self.base / "bin/tool"
         self.assertTrue(wrapper.is_file())
-        self.assertIn("APP_TYPE=binary", wrapper.read_text())
+        self.assertIn("APP_TYPE='binary'", wrapper.read_text())
         (self.base / "conf/tool.conf").write_text("net=off\n")
 
         argv, run = self.run_wrapper("tool")
@@ -1004,7 +1012,7 @@ class DefaultsAndProfileTest(unittest.TestCase):
 
 
 class ConfigParityTest(CliFixture):
-    """Python ve üretilen Bash sarmalayıcısının .conf yorumlamasını karşılaştırır."""
+    """Paylaşılan model ve üretilen Python runtime'ın .conf yorumlamasını karşılaştırır."""
 
     def setUp(self):
         super().setUp()
@@ -1017,7 +1025,7 @@ class ConfigParityTest(CliFixture):
         self.conf = self.base / "conf/alpha.conf"
 
     def _python_firejail_args(self, cfg) -> list[str]:
-        """load_config sonucunu Bash sarmalayıcısının kurallarıyla argümana çevirir."""
+        """load_config sonucunu runtime kurallarıyla firejail argümanına çevirir."""
         home_real = self.home.resolve()
         path_args = [(path, False) for path in cfg.rw_paths] + [
             (path, True) for path in cfg.ro_paths

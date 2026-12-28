@@ -1,7 +1,7 @@
 #!/bin/sh
 # Yerel commit kapısı: git config core.hooksPath .githooks
 set -e
-ruff check .
-ruff format --check .
-python3 -m py_compile fjwrap fjwrap-gui *.py
-python3 -m unittest discover -q
+uv run ruff check --isolated .
+uv run ruff format --check .
+uv run python -m py_compile fjwrap fjwrap-gui src/fjwrap/*.py tests/*.py
+uv run python -m unittest discover -q
