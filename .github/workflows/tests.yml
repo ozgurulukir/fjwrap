@@ -12,7 +12,7 @@ jobs:
       - name: Bağımlılıklar
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi gir1.2-gtk-4.0 python3-pip
+          sudo apt-get install -y python3-gi gir1.2-gtk-4.0 python3-pip xvfb xauth
           python3 -m pip install --break-system-packages --quiet "ruff==0.15.16"
       - name: Lint, biçim ve derleme
         run: |
@@ -21,4 +21,4 @@ jobs:
           ruff format --check .
           python3 -m py_compile fjwrap fjwrap-gui *.py
       - name: Testler
-        run: python3 -m unittest discover -v
+        run: xvfb-run -a python3 -m unittest discover -v
