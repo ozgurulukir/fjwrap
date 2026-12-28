@@ -85,6 +85,21 @@ class SettingsDialogLogicTest(GuiFixture):
         self.assertEqual(dialog.profile_dropdown.get_selected(), 0)
         self.assertEqual(dialog.profile_dropdown.get_model().get_n_items(), 3)
 
+    def test_profile_change_updates_switches_without_callback_errors(self):
+        with patch.object(
+            settings_dialog, "load_defaults", return_value=sandbox_config.AppConfig()
+        ):
+            dialog = settings_dialog.SettingsDialog(
+                None, "Genel", None, None, defaults=True
+            )
+        self.addCleanup(dialog.close)
+        dialog.on_switch_toggled(dialog.switches["net"], None)
+        dialog.profile_dropdown.set_selected(1)
+        self.assertEqual(
+            dialog.current_flags(),
+            sandbox_config.flags_for_profile(sandbox_config.PROFILE_STRICT),
+        )
+
     def test_classify_paths_splits_rw_and_ro(self):
         with patch.object(sandbox_config, "HOME", self.home):
             result = settings_dialog._classify_paths(

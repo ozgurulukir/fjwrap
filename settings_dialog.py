@@ -254,7 +254,7 @@ class SettingsDialog(Gtk.Window):
         finally:
             self._applying_profile = False
 
-    def on_switch_toggled(self, _switch) -> None:
+    def on_switch_toggled(self, _switch, _pspec) -> None:
         if self._applying_profile:
             return
         self._set_profile_selection(detect_profile(self.current_flags()))
