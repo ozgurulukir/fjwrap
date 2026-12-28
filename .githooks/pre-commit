@@ -3,5 +3,5 @@
 set -e
 ruff check .
 ruff format --check .
-python3 -m py_compile appimage appimage-gui *.py
+python3 -m py_compile fjwrap fjwrap-gui *.py
 python3 -m unittest discover -q

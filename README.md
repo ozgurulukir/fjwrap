@@ -1,4 +1,4 @@
-# appimag
+# fjwrap
 
 AppImage ve genel uygulama dosyaları için firejail sandbox sarmalayıcı yöneticisi.
 
@@ -17,13 +17,18 @@ AppImage ve genel uygulama dosyaları için firejail sandbox sarmalayıcı yöne
   **Özel** profil seçilebilir; genel varsayılanlar da aynı pencereden düzenlenir.
 
 Normal binary'lerde AppImage ikon çıkarma çalıştırılmaz; önceden yerleştirilmiş
-bir ikon varsa kullanılabilir.
+bir ikon varsa kullanılabilir. Proje/CLI adı `fjwrap`; gerçek `AppImage` biçimi
+adları ve firejail'in `--appimage` seçeneği aynı kalır.
+
+Varsayılan config dizini `~/.config/fjwrap-sandbox`dır. Yeni dizin yoksa ve eski
+`~/.config/appimage-sandbox` varsa mevcut kurulumlarda eski yol kullanılır;
+`CONFIG_DIR` ile açıkça başka bir dizin seçilebilir.
 
 ## Hızlı başlangıç
 
 ```bash
-./appimage                 # kaynak klasörleri tarar, sarmalayıcıları kurar
-./appimage-gui             # GTK4 arayüzü
+./fjwrap                 # kaynak klasörleri tarar, sarmalayıcıları kurar
+./fjwrap-gui             # GTK4 arayüzü
 ```
 
 `firejail` zorunludur. GUI için GTK4 + PyGObject gerekir. İndirdiğin binary'nin
@@ -34,12 +39,12 @@ izni yoksa CLI, ELF/shebang dosyalarını tanıyarak çalıştırma izni ekler; 
 
 | Komut | İşlev |
 | --- | --- |
-| `./appimage` | Sarmalayıcıları kur/güncelle |
-| `./appimage --no-net` | Varsayılan olarak ağ erişimini kapat |
-| `./appimage --remove` | Sarmalayıcıları sil; kısayolları kaynak dosyaya döndür |
-| `./appimage --import /yol/Uygulama` | AppImage veya sarmalanabilir dosyayı `APPS_DIR` altına kopyala |
-| `./appimage --add-folder /yol/Klasor` | Ek tarama klasörü ekle |
-| `./appimage --remove-folder /yol/Klasor` | Ek tarama klasörünü kaldır |
+| `./fjwrap` | Sarmalayıcıları kur/güncelle |
+| `./fjwrap --no-net` | Varsayılan olarak ağ erişimini kapat |
+| `./fjwrap --remove` | Sarmalayıcıları sil; kısayolları kaynak dosyaya döndür |
+| `./fjwrap --import /yol/Uygulama` | AppImage veya sarmalanabilir dosyayı `APPS_DIR` altına kopyala |
+| `./fjwrap --add-folder /yol/Klasor` | Ek tarama klasörü ekle |
+| `./fjwrap --remove-folder /yol/Klasor` | Ek tarama klasörünü kaldır |
 
 İçe aktarma mevcut dosyaların üzerine yazmaz. `--remove`, sandbox verisini
 `SANDBOX_ROOT` altında korur.

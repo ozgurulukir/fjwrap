@@ -18,6 +18,6 @@ jobs:
         run: |
           ruff check .
           ruff format --check .
-          python3 -m py_compile appimage appimage-gui *.py
+          python3 -m py_compile fjwrap fjwrap-gui *.py
       - name: Testler
         run: python3 -m unittest discover -v

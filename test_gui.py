@@ -21,7 +21,7 @@ import settings_dialog
 from sandbox_config import FLAGS
 
 ROOT = Path(__file__).resolve().parent
-_loader = SourceFileLoader("appimage_gui", str(ROOT / "appimage-gui"))
+_loader = SourceFileLoader("fjwrap_gui", str(ROOT / "fjwrap-gui"))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 gui = importlib.util.module_from_spec(_spec)
 _loader.exec_module(gui)

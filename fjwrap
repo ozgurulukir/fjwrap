@@ -217,7 +217,7 @@ def usage(stream=sys.stdout) -> None:
 kullanılamaz; yalnızca dosyaları/klasör listesini değiştirir.
 
 Ortam değişkenleri: APPS_DIR, SANDBOX_ROOT, BIN_DIR, DESKTOP_DIR, ICON_ROOT, CONFIG_DIR
-Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (appimage-gui ile düzenlenir)
+Uygulama başına firejail ayarları: {CONFIG_DIR}/<slug>.conf (fjwrap-gui ile düzenlenir)
 Genel varsayılanlar (özel ayarı olmayanlar): {CONFIG_DIR}/defaults.conf
 Ek tarama klasörleri: {CONFIG_DIR}/extra_folders.conf""",
         file=stream,

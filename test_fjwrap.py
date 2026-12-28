@@ -1,4 +1,4 @@
-"""appimage CLI'ı için uçtan uca testler (geçici dizinlerde çalışır)."""
+"""fjwrap CLI'ı için uçtan uca testler (geçici dizinlerde çalışır)."""
 
 import os
 import shutil
@@ -12,7 +12,7 @@ from unittest.mock import patch
 import sandbox_config
 from sandbox_config import HOME, is_valid_path, slugify
 
-SCRIPT = Path(__file__).resolve().parent / "appimage"
+SCRIPT = Path(__file__).resolve().parent / "fjwrap"
 
 
 class CliFixture(unittest.TestCase):
@@ -91,7 +91,7 @@ class CliFixture(unittest.TestCase):
         return argv, proc
 
 
-class AppImageCliTest(CliFixture):
+class FjwrapCliTest(CliFixture):
     def test_install_creates_wrapper_and_updates_desktop(self):
         app = self.make_app("Alpha.AppImage")
         self.seed_icon("alpha")
@@ -1102,7 +1102,7 @@ class ConfigParityTest(CliFixture):
             "invalid_values": b"net=yes\nsound=ON\ncaps_drop=1\n",
             "nul_in_flag": b"net=off\x00\n",
             "stray_invalid_utf8_line": b"net=off\n\xff\nsound=off\n",
-            "nonexistent_path": b"path=/tmp/appimag-parity-missing-dir\n",
+            "nonexistent_path": b"path=/tmp/fjwrap-parity-missing-dir\n",
             "traversal_and_relative": b"path=relative/path\nropath=/tmp/../etc\n",
             "home_aliases": (
                 f"path={self.home}/\npath={self.home}/.\npath={self.home}\n"

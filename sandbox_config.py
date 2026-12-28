@@ -10,7 +10,15 @@ from pathlib import Path
 HOME = Path.home()
 APPS_DIR = Path(os.environ.get("APPS_DIR", HOME / "Applications"))
 BIN_DIR = Path(os.environ.get("BIN_DIR", HOME / ".local/bin"))
-CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", HOME / ".config/appimage-sandbox"))
+CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", HOME / ".config/fjwrap-sandbox"))
+_LEGACY_CONFIG_DIR = HOME / ".config/appimage-sandbox"
+if (
+    "CONFIG_DIR" not in os.environ
+    and not CONFIG_DIR.exists()
+    and _LEGACY_CONFIG_DIR.exists()
+):
+    # Mevcut kurulumların ayarlarını kaybetmemek için eski varsayılan yola düş.
+    CONFIG_DIR = _LEGACY_CONFIG_DIR
 SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", HOME / ".sandboxes"))
 EXTRA_DIRS_FILENAME = "extra_folders.conf"
 DEFAULTS_FILENAME = "defaults.conf"
@@ -118,7 +126,7 @@ def strip_appimage_suffix(name: str) -> str:
 
 
 def slugify(name: str) -> str:
-    """appimage scriptinin eski bash sürümüyle aynı kuralı uygular.
+    """fjwrap scriptinin eski bash sürümüyle aynı kuralı uygular.
 
     Yalnızca ASCII harfler küçültülür; Unicode karakterler bash/sed gibi ayırıcıya
     dönüşür. Böylece eski sarmalayıcı adları korunur. `.desktop` soneki eski
@@ -160,7 +168,7 @@ def is_wrappable(path: Path) -> bool:
 
 
 def is_wrapper(path: Path) -> bool:
-    """appimage scriptinin ürettiği sarmalayıcı mı (ilk 4 KB'da TARGET_APP= imzası)?"""
+    """fjwrap scriptinin ürettiği sarmalayıcı mı (ilk 4 KB'da TARGET_APP= imzası)?"""
     if not path.is_file():
         return False
     try:

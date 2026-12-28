@@ -23,7 +23,7 @@ from sandbox_config import (  # noqa: E402
 )
 from settings_dialog import SettingsDialog  # noqa: E402
 
-SCRIPT = Path(__file__).resolve().parent / "appimage"
+SCRIPT = Path(__file__).resolve().parent / "fjwrap"
 INSTALL_BUTTON_LABEL = "Kur / güncelle"
 REMOVE_BUTTON_LABEL = "Sarmalayıcıları kaldır"
 
@@ -653,7 +653,7 @@ class Window(Gtk.ApplicationWindow):
 
     def run_script(self, args: list[str]):
         self.set_busy(True)
-        self.append_log(f"$ appimage {' '.join(args)}\n")
+        self.append_log(f"$ fjwrap {' '.join(args)}\n")
 
         def worker():
             try:
@@ -718,7 +718,7 @@ class Window(Gtk.ApplicationWindow):
 
 class App(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="local.aristo.appimage-gui")
+        super().__init__(application_id="local.aristo.fjwrap-gui")
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
